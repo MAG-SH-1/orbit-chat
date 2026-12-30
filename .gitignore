@@ -1,0 +1,49 @@
+# Dependencies and generated builds
+node_modules/
+__pycache__/
+*.py[cod]
+*.gz
+pwa/index.html
+pwa/loader.html
+
+# Wallet keys and local secrets
+testnet-wallets.json
+*wallet*.json
+*Wallet*.json
+*.secret*
+*secret*.json
+.env
+.env.*
+*.pem
+*.key
+orbit-chat-history*
+*history-backup*
+
+# Logs, test output and local backups
+*.log
+logs/
+*results*.json
+*-cost.json
+*start-ledger.json
+hook/stateless-snapshots*.json
+hook/stateless-upgrade.json
+before-*/
+backups/
+backup/
+*.bak
+*.backup
+*.tmp
+
+# Screenshots (documentation images live in docs/)
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+pwa/**/*.png
+screenshots/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

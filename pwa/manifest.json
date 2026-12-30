@@ -1,0 +1,124 @@
+{
+  "network": 21338,
+  "appAccount": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+  "pwaUrl": "https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp",
+  "htmlBytes": 149894,
+  "gzBytes": 50002,
+  "chunks": [
+    "rfR6rnYf5YGKcrh96w4mixcwY6nB9ZbU83",
+    "rNg7opoJ7TLLA7Fhb9N6xPgzFCddUUaXeS",
+    "rpJ2zqhpbcYSeUcT2KKogB6uyVKa8c4UWZ",
+    "rpqXxDg8yC8RqmxeB7Ey2CU4nMXoahiMC5",
+    "rUszj2nZmRfxv7Q7GS2m1riMapd4cJLza2",
+    "r35MbCQRiMpytUFzwHZExdaDCaiof36gCS",
+    "r4Yb7bikM7CmwErJgSHcVMBT7MSDTJD45S",
+    "rnSdR6j6QHoa2ZKgHi2Jpf2ZWKJRUaDRhd",
+    "rfWxg2mdxLgN6ufG6wMfvm48NnXU7biW4Y",
+    "rBcwPZiZKLoQkSo3HNNAWgvANUVvpNigLQ",
+    "rPJ5VQNKE2zVTGNsj47HjEyWgdtSeRsK7o",
+    "rHfnzM53DNLVrazuAHcBPgn7qEY2n8rKAG",
+    "rsen3mnZkRyXdjJtmbnRXB4uFe2ecU4TTn",
+    "r92NbXJTsyW9pdSgf9doG4DtyLggAA8G7j",
+    "rn6rxUpWFoUhVs9MGx1SizPC8MxNd4qBSA"
+  ],
+  "sha256": "47857ef6dec16618c4208480f83e0ec47d56b806b62457a5a827e771fb7fdbf9",
+  "loaderBytes": 2056,
+  "transactions": [
+    {
+      "role": "pwac1",
+      "account": "rfR6rnYf5YGKcrh96w4mixcwY6nB9ZbU83",
+      "hash": "A4E567A805BCA40D59F804B552E3A150D908A115BD2880A272C1E8E8AC822A48",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac2",
+      "account": "rNg7opoJ7TLLA7Fhb9N6xPgzFCddUUaXeS",
+      "hash": "2902D52910603AB16FDAFF9B50705C420183DD16B644AA092A75CEA20E3053A8",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac3",
+      "account": "rpJ2zqhpbcYSeUcT2KKogB6uyVKa8c4UWZ",
+      "hash": "6DED83291E2DB81F090E900F0E3D7079E816426EF4A0A1BA6CF1C60A38EBB1A0",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac4",
+      "account": "rpqXxDg8yC8RqmxeB7Ey2CU4nMXoahiMC5",
+      "hash": "D9703E0821B3551D47E1E8691BB1506FC98DBD80C42F8FB9BA1083470EC10203",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac5",
+      "account": "rUszj2nZmRfxv7Q7GS2m1riMapd4cJLza2",
+      "hash": "0FA12947E5604D0BB07FD48A5F295A7CA297807F1BD44B4256B2825AA6E22957",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac6",
+      "account": "r35MbCQRiMpytUFzwHZExdaDCaiof36gCS",
+      "hash": "9BAF8307D069EE91BE63C11D1DF067E9D2F7676CD4ADF6DA132B7E58EE766798",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac7",
+      "account": "r4Yb7bikM7CmwErJgSHcVMBT7MSDTJD45S",
+      "hash": "F10DF8EF2FFA4A423CE1461E5411FBC9AC80B6D5A704E722636C25753877AA0B",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac8",
+      "account": "rnSdR6j6QHoa2ZKgHi2Jpf2ZWKJRUaDRhd",
+      "hash": "55197C7FA9019A670E7A2B67B9A3E5208537D2109F62BF501E263E5C3079576A",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac9",
+      "account": "rfWxg2mdxLgN6ufG6wMfvm48NnXU7biW4Y",
+      "hash": "052911969F1D1171A774A5F555DE3273752872D7029B680730449267009F4154",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac10",
+      "account": "rBcwPZiZKLoQkSo3HNNAWgvANUVvpNigLQ",
+      "hash": "C892333AADDC425C0FFCD8AA545AEBC82F6E7CBF35DA2D3A0EBFCC206FE40A5E",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac11",
+      "account": "rPJ5VQNKE2zVTGNsj47HjEyWgdtSeRsK7o",
+      "hash": "210B6778AC0280DF64662825D3D33779DC3709DEA4D044DB51A1821B9AEC59C3",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac12",
+      "account": "rHfnzM53DNLVrazuAHcBPgn7qEY2n8rKAG",
+      "hash": "F3DC91F661F42E2B354FA1FDF9CCA461806AA9CF2C1BC703133069DB52F382BA",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac13",
+      "account": "rsen3mnZkRyXdjJtmbnRXB4uFe2ecU4TTn",
+      "hash": "F4D2BBCDD66CFE7F90E3112CFCE7C3880CD8F4AA5A78F031019FFF3BE6A200FE",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac14",
+      "account": "r92NbXJTsyW9pdSgf9doG4DtyLggAA8G7j",
+      "hash": "FED2C6DF79E738486C4F96DB328D38946B7DB361AFC5E9C2A575C0ABBD20760F",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac15",
+      "account": "rn6rxUpWFoUhVs9MGx1SizPC8MxNd4qBSA",
+      "hash": "A66864B7350FA99B10FD8F375FD93FD8C3E8B3AB4AA8217D5F7DFE0ED387E9DA",
+      "fee": "3860"
+    },
+    {
+      "role": "app",
+      "account": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+      "hash": "9AC3D3CF8EA441046C83B646CCF3D7E8E5A30B0B4F441229E493DD899D00684B",
+      "fee": "2489"
+    }
+  ]
+}

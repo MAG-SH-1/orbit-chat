@@ -1,0 +1,195 @@
+# Orbit Chat
+
+Orbit Chat is an end-to-end encrypted messenger for Xahau. Both the application and the encrypted messages live on the Xahau ledger; there is no separate messaging server. The browser app is a single bundled HTML page, published through xahauwin AppLoader across several chunk accounts.
+
+**Testnet:** [Open Orbit Chat](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp)
+
+This is a testnet MVP (Xahau network ID `21338`). It has not been independently security-audited and is not deployed to mainnet.
+
+| Chat list | Hidden chats |
+| --- | --- |
+| ![Orbit Chat list](docs/chat.png) | ![Expanded hidden chats](docs/hidden-chats.png) |
+
+## Architecture
+
+```text
+xahauwin page
+  -> AppLoader on the app account (small bootstrap loader)
+  -> loads compressed app chunks from chunk accounts
+  -> verifies SHA-256, decompresses and runs Orbit Chat
+
+Browser wallet
+  -> REG / DEL Invoke transactions -> app account hook
+  -> encrypted message Invoke transactions -> recipient wallet
+
+Login and polling
+  -> account_tx on the user's own wallet -> decrypt locally
+```
+
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 15 chunks; see `pwa/manifest.json`.
+- **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
+- **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
+- **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. Optional archive copies use an `OCA` memo.
+- **Loading chats.** At login the app reads the user's own transaction history and rebuilds the chat list. Public encryption keys for a known address are read from that address's history. Nickname search runs only when requested and scans up to three recent pages of the app account's history.
+- **Hook.** `hook/orbit_msg.c` validates `REG` and `DEL` transactions sent to the app account and rejects other operations. It stores no hook state. Direct messages do not execute this hook; the client discards malformed messages and messages it cannot decrypt.
+
+### Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `pwa/src/app.js` | User interface, wallet login, ledger synchronization, chat management |
+| `pwa/src/crypto.js` | Hybrid handshake and Double Ratchet |
+| `pwa/src/archive.js` | Ledger archive, encrypted backup files, deletion markers |
+| `pwa/src/xahau.js`, `pwa/src/ripemd160.js` | Wallet derivation, transaction serialization, signing and RPC |
+| `pwa/src/directory.js` | Registration and nickname lookup |
+| `pwa/src/store.js` | IndexedDB storage with an in-memory fallback |
+| `pwa/build.mjs`, `pwa/publish.mjs`, `pwa/republish*.mjs` | App build and publishing scripts |
+| `pwa/manifest.json`, `pwa/chunks.json` | Public deployment manifest and chunk-account baseline |
+| `hook/` | Hook source, compiler headers and deployment scripts |
+| `scripts/` | Testnet RPC helpers and AppLoader validation |
+| Root `*.py`, `test-crypto-and-codec.mjs`, `reject-live.mjs` | Tests |
+
+## Cryptography
+
+Cryptographic primitives come from the noble libraries (`@noble/curves`, `@noble/ciphers`, `@noble/hashes`, `@noble/post-quantum`). Ed25519 transaction signing is bundled into the app.
+
+1. **Identity keys.** HKDF-SHA256 derives separate X25519 and ML-KEM-768 identity keys from the wallet's entropy. These are separate from the Ed25519 transaction-signing key.
+2. **Hybrid handshake.** The sender combines static and ephemeral X25519 shared secrets with an ML-KEM-768 shared secret using HKDF-SHA256. The derivation binds the sender and recipient addresses. The handshake carries the sender's ephemeral public key and the ML-KEM ciphertext.
+3. **Double Ratchet.** After the handshake, a Signal-style Double Ratchet advances separate sending and receiving chains. A new X25519 exchange refreshes the root key when replies arrive. Used message keys are discarded. Up to 64 skipped messages can be retained for out-of-order delivery.
+4. **Message encryption.** Each message uses XChaCha20-Poly1305 with a random 24-byte nonce. The ratchet header is authenticated as additional data.
+5. **New devices.** A device without existing ratchet state starts a new handshake with its first message.
+
+The initial handshake includes post-quantum protection. Subsequent Double Ratchet DH steps use X25519. Ledger archives and backup files use separate HKDF-derived keys.
+
+## Public and encrypted data
+
+| Public on the ledger | Encrypted or private |
+| --- | --- |
+| Sender and recipient addresses | Message text, including emoji |
+| Transaction time, fee and size | Optional archive copies of sent messages |
+| Message type and ratchet header | The peer address inside a chat-deletion marker |
+| Registered public encryption keys | Exported history file contents |
+| Optional public nickname | Private contact nicknames, unless exported |
+| The existence and author of registration and deletion transactions | Wallet key and ratchet state on the device |
+
+Nicknames are optional and are not unique. A public nickname may contain up to 24 bytes of Latin letters, digits, spaces, underscores and hyphens, without leading or trailing spaces. The app displays it with the last two characters of the address.
+
+Local storage is a different boundary: decrypted messages and ratchet state are stored in the browser's IndexedDB, and a remembered wallet key is stored in `localStorage`. Anyone with access to that browser profile or a compromised device may be able to read them.
+
+## History and chat management
+
+Old ratchet message keys are deleted, so a new device cannot generally decrypt earlier messages from the wallet key alone. It still discovers chats and shows a placeholder for unavailable messages.
+
+The user can choose either or both recovery options:
+
+- **Keep history in ledger.** Off by default. When enabled, each newly sent message includes an additional copy encrypted with a key derived from the sender's wallet key. Any device signed in with that wallet can read the copy. It applies only to future sent messages; received messages are not archived this way. At login, the app restores the switch from the user's latest sent message, unless a local change is pending. Anyone who obtains the wallet key can decrypt all of that user's archived messages.
+- **Export and import.** Wallet & Settings exports the device's sent and received messages, encryption state and hidden chats as data encrypted with a key derived from the wallet. Import it on another device using the same wallet. The embedded xahauwin page supports copying and pasting the backup data. Export and import are free. Stop using the old device after exporting; using the same ratchet conversations on two devices can break decryption.
+
+Opening the app inside the xahauwin page may leave only in-memory storage. Use **Open in new window** to keep browser data between reloads.
+
+### Hiding and deleting chats
+
+- **Hide** moves a chat to the collapsible **Hidden chats** list for free. Chats with no sent or received message for five days are hidden automatically, based on ledger time. Both lists show the newest chats first. A new message brings a hidden chat back. Manual hide and unhide choices are local to the device.
+- **Delete chat** writes an encrypted `DEL` marker to the ledger. The chat disappears from both lists on every device after syncing. Nothing is erased from the ledger. A new sent or received message restores the chat with whatever history the device can read.
+
+## Costs
+
+Approximate testnet figures. The wallet queries the fee before signing, and fees vary with transaction size and network load.
+
+| Action | Approximate cost |
+| --- | --- |
+| Activate a new wallet | Recommended 1.5 XAH; 1 XAH stays locked as reserve |
+| Register or update public keys and nickname | One transaction fee, paid in XAH |
+| Short message | 0.00024 XAH (estimated) |
+| Short message with archive copy | About 0.00031 XAH (estimated) |
+| First message with key exchange | About 0.0015–0.0016 XAH |
+| Delete chat marker | About 0.0031 XAH |
+| Read messages, hide/unhide chats, export/import | Free |
+| Publish one app chunk or the loader | About 0.0049 XAH per changed account |
+| Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |
+
+Installing a hook costs substantially more than sending a message; the two hook installations during the direct-delivery change together cost about 1.86 testnet XAH. Combined encoded message and archive memos are limited to 980 bytes by the client, so archived messages have less room for text.
+
+## Build and publish
+
+Requirements: Node.js with ES module and import support (Node 20 or later) and npm. The browser needs DecompressionStream and Web Crypto. Build and test commands below are run from the repository root.
+
+```sh
+npm ci
+npm run build
+npm run build:hook
+```
+
+`npm run build` bundles `pwa/src/app.js` and its libraries into `pwa/index.html`, using the public app address and hook namespace in `hook/deploy-result.json`. The chunk count printed by this build is a base64 estimate; the current publisher uses more compact encoding.
+
+### Wallet file
+
+Publishing and most tests need a local `testnet-wallets.json` in the repository root. It is ignored by Git. Store it with restrictive permissions such as `chmod 600 testnet-wallets.json`, and never commit it. Each entry maps a role to a wallet:
+
+```json
+{
+  "app":   { "address": "<app address>",   "seed": "<app wallet key>" },
+  "alice": { "address": "<test address>",  "seed": "<test wallet key>" },
+  "bob":   { "address": "<test address>",  "seed": "<test wallet key>" },
+  "carol": { "address": "<test address>",  "seed": "<test wallet key>" },
+  "pwac1": { "address": "<chunk address>", "seed": "<chunk wallet key>" },
+  "pwac2": { "address": "<chunk address>", "seed": "<chunk wallet key>" }
+}
+```
+
+Chunk roles must be consecutive (`pwac1`, `pwac2`, …), and the existing chunk accounts must match `pwa/chunks.json`. To add a chunk, add and fund the next consecutive chunk wallet yourself before republishing. The current republisher only uses accounts already listed in the wallet file; beyond that it puts any remaining data into the loader, which must still fit within 4,096 bytes. If an initial deployment needs funding for new wallets, `scripts/testnet.mjs` reads a funded `player` role from the same file.
+
+### Update the existing testnet app
+
+```sh
+npm run build
+node pwa/republish-stateless.mjs            # prepares the loader; submits no transactions
+node pwa/republish-stateless.mjs --execute  # writes changed chunks, then the app loader
+```
+
+Publishing edits the generated `pwa/loader.html` and, when executed, `pwa/manifest.json`. All publishing scripts target Xahau Testnet.
+
+### Build and update the hook
+
+```sh
+npm run build:hook
+node hook/upgrade-stateless.mjs            # simulates the upgrade
+node hook/upgrade-stateless.mjs --execute  # installs the hook on the existing testnet app
+```
+
+See [hook/README.md](hook/README.md).
+
+### Legacy scripts
+
+- `hook/deploy-and-test.mjs` was the initial deployment and test script. It generates wallets if needed, funds them and immediately submits transactions. Its registration and message tests describe the earlier protocol.
+- `pwa/publish.mjs` is the earlier initial publisher, and `pwa/republish.mjs` is the earlier republisher. Both use the older formats. Use `pwa/republish-stateless.mjs` for current updates.
+
+## Tests
+
+```sh
+npm test
+```
+
+The crypto test compares wallet derivation and transaction signing against xrpl.js, checks the hybrid handshake and Double Ratchet, and verifies that a third party cannot decrypt a message. It reads ledger definitions from testnet but does not submit transactions. It requires Alice, Bob, Carol and app entries in the wallet file.
+
+Browser tests use Python Playwright and Google Chrome at `/usr/bin/google-chrome`:
+
+```sh
+pip install playwright
+python3 live-delete-direct.py
+```
+
+**Live test scripts submit real testnet transactions and spend test XAH.** `e2e.py` tests the local built app; the `live-*.py` scripts test the published app. Several older scripts target previous protocol versions. `live-delete-direct-resume.py` continues an interrupted `live-delete-direct.py` run and needs local result files that are not included here. `reject-live.mjs` sends a live test transaction to check hook rejection.
+
+## Limitations
+
+- Testnet only. Moving to another network requires changing network IDs, RPC endpoints and deployment configuration.
+- The ledger is permanent. Neither messages nor metadata can be deleted from it.
+- Losing the wallet key and all devices loses access permanently. There is no recovery service.
+- Older incoming messages sent through the app account before direct delivery are not automatically discovered on a new device. They remain available only on a device that saved them or through an imported backup.
+- Direct messages are filtered only by the client. Anyone can send malformed or spam transactions to a wallet; the app ignores them, but they remain in the wallet's ledger history.
+- Nickname search is limited to recent app-account transactions. Use a full wallet address to find other users.
+- Public RPC nodes may rate-limit requests, and login reads the user's account history.
+- Messages are short text. There are no file attachments, group chats or push notifications.
+- The embedded xahauwin view may not persist local data.
+- This repository is a snapshot of an actively developed MVP; its security has not been audited.

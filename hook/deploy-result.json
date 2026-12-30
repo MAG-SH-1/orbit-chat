@@ -1,0 +1,89 @@
+{
+  "app": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+  "namespace": "D8DDE29FA4C1D281EA430EB82892AE300E3699881BDBF0F6486074F302D1EB29",
+  "accounts": {
+    "app": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+    "alice": "rJyRugfFfuMafspUqCy7uY3zPoYYr9SWWU",
+    "bob": "rnfEkv5Ycw8qij8fa9J413Noik5s7CgzdP",
+    "carol": "rE4MLNAGmD7LCjzyFBrArdJp8UVp8zorHt"
+  },
+  "setHookRes": {
+    "label": "SetHook",
+    "hash": "04A50D1C37426EF8A6EE59893626EB9F7C9E6143F61280C810315E45494329A3",
+    "result": "tesSUCCESS",
+    "fee": "724822",
+    "hooks": []
+  },
+  "rejPay": {
+    "label": "reject-payment",
+    "hash": "42C04FB5F2B76D1ECA60A0B9E69319AAC90BB4217F4B97F4D998CE8666B92323",
+    "result": "tecHOOK_REJECTED",
+    "fee": "1307",
+    "hooks": [
+      {
+        "code": "1",
+        "msg": "OrbitChat: Invoke only\u0000"
+      }
+    ]
+  },
+  "rejNoOp": {
+    "label": "reject-invoke-no-op",
+    "hash": "707A6DD3C6A2AA5BCF316212E1662891D5AD678129064EAAD869BB0946473B1D",
+    "result": "tecHOOK_REJECTED",
+    "fee": "1307",
+    "hooks": [
+      {
+        "code": "2",
+        "msg": "OrbitChat: missing OP\u0000"
+      }
+    ]
+  },
+  "rejNoMemo": {
+    "label": "reject-msg-no-memo",
+    "hash": "54C3418C7F12FB8B4B1B2301A3E83897247F695D7E9D6536692455E109150B64",
+    "result": "tecHOOK_REJECTED",
+    "fee": "1339",
+    "hooks": [
+      {
+        "code": "16",
+        "msg": "OrbitChat: no Memos\u0000"
+      }
+    ]
+  },
+  "regRes": {
+    "label": "valid-reg",
+    "hash": "2E4FFB6045156E35B8DEB3BB92C18B842C5EFFD1FE140C8EDEB2206CADB3CF7F",
+    "result": "tesSUCCESS",
+    "fee": "2818",
+    "hooks": [
+      {
+        "code": "0",
+        "msg": "OrbitChat: key registered\u0000"
+      }
+    ]
+  },
+  "msgRes": {
+    "label": "valid-msg",
+    "hash": "274DF734FA0F115A1F9F909414485427167F8365DCD9E73DC0457DABCD70679D",
+    "result": "tesSUCCESS",
+    "fee": "1366",
+    "hooks": [
+      {
+        "code": "0",
+        "msg": "OrbitChat: message accepted\u0000"
+      }
+    ]
+  },
+  "hsRes": {
+    "label": "valid-handshake-msg",
+    "hash": "407A28B04764B2E04FC879ADC9AA2C6DAA19D8960ACBD507CF6F4BDD925D15F8",
+    "result": "tesSUCCESS",
+    "fee": "2683",
+    "hooks": [
+      {
+        "code": "0",
+        "msg": "OrbitChat: message accepted\u0000"
+      }
+    ]
+  }
+}

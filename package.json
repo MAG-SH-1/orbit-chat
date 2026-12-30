@@ -1,0 +1,32 @@
+{
+  "name": "orbit-chat",
+  "version": "1.0.0",
+  "description": "End-to-end encrypted messenger on Xahau",
+  "main": "index.js",
+  "scripts": {
+    "build": "node pwa/build.mjs",
+    "build:hook": "node hook/build.mjs",
+    "test": "node test-crypto-and-codec.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.2",
+    "esbuild": "^0.28.2"
+  },
+  "private": true,
+  "devDependencies": {
+    "xrpl": "6.0.0",
+    "ripple-binary-codec": "3.0.0",
+    "ripple-keypairs": "4.0.0",
+    "ripple-address-codec": "6.0.0",
+    "hooks-compiler": "0.2.0",
+    "terser": "5.51.4",
+    "@gfx/zopfli": "1.0.15"
+  }
+}

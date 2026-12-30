@@ -1,0 +1,117 @@
+{
+  "network": 21338,
+  "appAccount": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+  "pwaUrl": "https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp",
+  "htmlBytes": 129041,
+  "gzBytes": 40981,
+  "chunks": [
+    "rfR6rnYf5YGKcrh96w4mixcwY6nB9ZbU83",
+    "rNg7opoJ7TLLA7Fhb9N6xPgzFCddUUaXeS",
+    "rpJ2zqhpbcYSeUcT2KKogB6uyVKa8c4UWZ",
+    "rpqXxDg8yC8RqmxeB7Ey2CU4nMXoahiMC5",
+    "rUszj2nZmRfxv7Q7GS2m1riMapd4cJLza2",
+    "r35MbCQRiMpytUFzwHZExdaDCaiof36gCS",
+    "r4Yb7bikM7CmwErJgSHcVMBT7MSDTJD45S",
+    "rnSdR6j6QHoa2ZKgHi2Jpf2ZWKJRUaDRhd",
+    "rfWxg2mdxLgN6ufG6wMfvm48NnXU7biW4Y",
+    "rBcwPZiZKLoQkSo3HNNAWgvANUVvpNigLQ",
+    "rPJ5VQNKE2zVTGNsj47HjEyWgdtSeRsK7o",
+    "rHfnzM53DNLVrazuAHcBPgn7qEY2n8rKAG",
+    "rsen3mnZkRyXdjJtmbnRXB4uFe2ecU4TTn",
+    "r92NbXJTsyW9pdSgf9doG4DtyLggAA8G7j"
+  ],
+  "sha256": "ad37f007661489fd181b1f3601470cdd1ea244ed8bc33fc18e14480d7c8ce089",
+  "loaderBytes": 2443,
+  "transactions": [
+    {
+      "role": "pwac1",
+      "account": "rfR6rnYf5YGKcrh96w4mixcwY6nB9ZbU83",
+      "hash": "6C64C2F4CD7ADF7ACFFCEF1D71CE0AEFA065589C732F4F2B81618EF6B9AF992F",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac2",
+      "account": "rNg7opoJ7TLLA7Fhb9N6xPgzFCddUUaXeS",
+      "hash": "E39C5C9AEE9E0652AB53F789899DDA28F5D2E609D7B4F86C3C9B795B2BCCE585",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac3",
+      "account": "rpJ2zqhpbcYSeUcT2KKogB6uyVKa8c4UWZ",
+      "hash": "7EAE3AB13A9FEC0CB85DEE738DC3BA3FCD6FFCDB076CD2D103D4EEF9A4D3C9A7",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac4",
+      "account": "rpqXxDg8yC8RqmxeB7Ey2CU4nMXoahiMC5",
+      "hash": "499BAFF2D8125E899E502BB061CEF34CD6F38D4D65C9ACA2A5F7D9CC9C42BFE1",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac5",
+      "account": "rUszj2nZmRfxv7Q7GS2m1riMapd4cJLza2",
+      "hash": "D5E21561E11F78E5A9110A1DFFD84CC80FEC98037D070FCE35A069E0DD471BA4",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac6",
+      "account": "r35MbCQRiMpytUFzwHZExdaDCaiof36gCS",
+      "hash": "3315E9BF007FB6AF22E7C77111F96E24207F145C4BF4FF0F8051CA389293234C",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac7",
+      "account": "r4Yb7bikM7CmwErJgSHcVMBT7MSDTJD45S",
+      "hash": "21C032A1CE02D4B67ACE1B703AD905E0639CDBE373528A28F6FEB2B714C4002E",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac8",
+      "account": "rnSdR6j6QHoa2ZKgHi2Jpf2ZWKJRUaDRhd",
+      "hash": "3C5500D87A2487C8C6FE967A4A69F0326D763AB4D7BB28B1847167F69D76F448",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac9",
+      "account": "rfWxg2mdxLgN6ufG6wMfvm48NnXU7biW4Y",
+      "hash": "FD77F2AC796FC6DBB02004F3770CE46294F1FF165819C3687424F937990DBE83",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac10",
+      "account": "rBcwPZiZKLoQkSo3HNNAWgvANUVvpNigLQ",
+      "hash": "B2E51146E7529DA6AB5712DD6E6B0853AC585BF767891D86E74B01704D2EF7E0",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac11",
+      "account": "rPJ5VQNKE2zVTGNsj47HjEyWgdtSeRsK7o",
+      "hash": "D22508457293CC9234840AF474360DBF017CB88FF7186B3533A6AA88F7EBDDAA",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac12",
+      "account": "rHfnzM53DNLVrazuAHcBPgn7qEY2n8rKAG",
+      "hash": "17BA2B0F0304248237092D1FB5712E35E26688255188996BA78ED0817D27B670",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac13",
+      "account": "rsen3mnZkRyXdjJtmbnRXB4uFe2ecU4TTn",
+      "hash": "6ECB7C9E8B7B4AD6A9859CC277D7B445E5240B5A3FE8C85417EDA5C5C2D6883C",
+      "fee": "4937"
+    },
+    {
+      "role": "pwac14",
+      "account": "r92NbXJTsyW9pdSgf9doG4DtyLggAA8G7j",
+      "hash": "1F64B9CCF06229BB57579FD3217E625066F56781C6F04451BFA595456CBB0C11",
+      "fee": "2537"
+    },
+    {
+      "role": "app",
+      "account": "rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo",
+      "hash": "EAAA62DBD86D5847E750331CF6045A0375F72A64A9EBE208D4816252F93AB9E9",
+      "fee": "2953"
+    }
+  ]
+}
