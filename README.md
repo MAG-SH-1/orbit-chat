@@ -26,7 +26,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 20 chunks (`pwac1`–`pwac20`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 21 chunks (`pwac1`–`pwac21`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -144,6 +144,14 @@ Unread badges appear next to each chat and group, and the Chats tab shows the to
 - **Hide** moves a chat to the collapsible **Hidden chats** list for free. Chats with no sent or received message for five days are hidden automatically, based on ledger time. Both lists show the newest chats first. A new message brings a hidden chat back. Manual hide and unhide choices are local to the device.
 - **Delete chat** writes an encrypted `DEL` marker to the ledger. The chat disappears from both lists on every device after syncing. Nothing is erased from the ledger. A new sent or received message restores the chat with whatever history the device can read.
 
+### Avatars
+
+In Wallet & Settings, each user can choose an NFT, Gravatar, identicon, or automatic avatar. The choice is public and is saved in one REG transaction using optional AvatarMode and URITokenID HookParameters. REG remains valid without these fields, and the hook does not store avatar state.
+
+Without an explicit choice, Orbit Chat tries the saved NFT, then Gravatar based on the account's EmailHash, then an identicon generated locally from the wallet address. An explicitly chosen NFT or Gravatar falls back to the identicon if it is unavailable. The app checks NFT ownership on the ledger. Changing the nickname keeps the avatar choice, and changing the avatar keeps the nickname. Avatar lookups are cached until the app is reopened or the current user changes their avatar. Other users may need to reopen the app to see a change.
+
+Each avatar change costs one registration transaction fee. Loading and viewing avatars is free.
+
 ## Costs
 
 Approximate testnet figures. The wallet queries the fee before signing, and fees vary with transaction size and network load.
@@ -163,6 +171,7 @@ Approximate testnet figures. The wallet queries the fee before signing, and fees
 | Ban / unban in a public group (measured) | 0.000198 XAH / 0.000200 XAH |
 | Ban in a private group | One group-state transaction plus delivery of the new key to remaining members |
 | Delete group for everyone or for yourself | Current fee estimate shown in the confirmation dialog |
+| Change avatar (measured) | 0.004725–0.004770 XAH, one registration transaction |
 | Read messages, mark as read, mute, hide/unhide chats, export/import | Free |
 | Publish one app chunk or the loader | About 0.0049 XAH per changed account |
 | Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |

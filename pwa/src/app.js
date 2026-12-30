@@ -25,6 +25,10 @@ import {
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
+import {
+  avatarHtml, avatarParameters, registrationPublished, listOwnedTokens,
+  ownedToken, nftImage, decodeTokenUri
+} from './avatars.js';
 
 const SEED_KEY = 'orbit_chat_seed_v1';
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -181,7 +185,18 @@ function finishRegistration(reg) {
   S.directoryFor = S.wallet.address;
 }
 
-async function publishRegistration(nick) {
+function registrationTx(id, nick, choice) {
+  return {
+    destination: APP_ACCOUNT,
+    hookParameters: [{ name: utf8('OP'), value: utf8('REG') }, ...avatarParameters(choice)],
+    blob: registrationBlob(id, nick),
+  };
+}
+function sameAvatar(a, b) {
+  return (a?.avatarMode || '') === (b?.avatarMode || '') &&
+    (a?.uriTokenId || '') === (b?.uriTokenId || '');
+}
+async function publishRegistration(nick, avatarChoice = null) {
   if (S.registering) return;
   validateNick(nick);
   if (!S.activated) throw new Error('Activate your wallet first.');
@@ -191,18 +206,21 @@ async function publishRegistration(nick) {
   setStatus('Publishing your registration on Xahau…');
   try {
     let reg = null;
-    if (retry) {
-      // An earlier attempt may have reached the ledger even if its response was lost.
-      const existing = await latestRegistration(w.address);
-      if (S.wallet !== w) return;
-      if (matchesIdentity(existing, id) && existing.nick === nick) reg = existing;
-    }
+    const existing = S.keyRegistered || retry ? await latestRegistration(w.address) : null;
+    if (S.wallet !== w) return;
+    const choice = avatarChoice || existing || {};
+    // Avatar changes keep the latest published nickname; nickname changes keep the avatar.
+    if (avatarChoice && existing) nick = existing.nick;
+    if (avatarChoice?.avatarMode === 'nft' && !await ownedToken(w.address, avatarChoice.uriTokenId))
+      throw new Error('This wallet no longer owns the selected NFT.');
+    if (S.wallet !== w) return;
+    // An earlier attempt may have reached the ledger even if its response was lost.
+    if (retry && matchesIdentity(existing, id) && existing.nick === nick && sameAvatar(existing, choice) &&
+        S.registrationAttempt && S.registrationAttempt.nick === nick && sameAvatar(S.registrationAttempt, choice)) reg = existing;
     if (!reg) {
-      const res = await submitInvoke(w, {
-        destination: APP_ACCOUNT,
-        hookParameters: [{ name: utf8('OP'), value: utf8('REG') }],
-        blob: registrationBlob(id, nick),
-      });
+      S.registrationAttempt = { nick, avatarMode: choice.avatarMode, uriTokenId: choice.uriTokenId };
+      const res = await submitInvoke(w, registrationTx(id, nick, choice));
+      S.lastRegistrationFee = res.fee;
       if (S.wallet !== w) return;
       for (let n = 0; n < 4; n++) {
         const latest = await latestRegistration(w.address);
@@ -213,10 +231,12 @@ async function publishRegistration(nick) {
       if (!reg) throw new Error('Registration is confirmed but not yet visible. Try again shortly.');
     }
     finishRegistration(reg);
+    registrationPublished(reg);
+    S.avatarPicker = null;
     const ai = await rpc('account_info', { account: w.address, ledger_index: 'validated' }).catch(() => null);
     if (S.wallet !== w) return;
     if (ai?.account_data) S.balanceDrops = Number(ai.account_data.Balance || 0);
-    setStatus('Registration published on Xahau ✓');
+    setStatus(avatarChoice ? 'Avatar published on Xahau ✓' : 'Registration published on Xahau ✓');
   } catch (e) {
     if (S.wallet === w) {
       S.registrationFailed = true;
@@ -228,6 +248,150 @@ async function publishRegistration(nick) {
       render(true);
     }
   }
+}
+
+function avatarPicker() {
+  if (!S.avatarPicker || S.avatarPicker.owner !== S.wallet.address) {
+    const reg = directory.get(S.wallet.address);
+    S.avatarPicker = {
+      owner: S.wallet.address, mode: reg?.avatarMode || 'auto',
+      token: reg?.uriTokenId || '', tokens: null, images: {}, loading: false, error: '', fee: null,
+    };
+  }
+  return S.avatarPicker;
+}
+function pickerChoice(p) {
+  return p.mode === 'auto' ? {} : p.mode === 'nft'
+    ? { avatarMode: 'nft', uriTokenId: p.token }
+    : { avatarMode: p.mode };
+}
+function renderAvatarSettings() {
+  const p = avatarPicker();
+  const reg = directory.get(S.wallet.address);
+  const labels = { auto: 'Automatic', nft: 'NFT', gravatar: 'Gravatar', identicon: 'Identicon' };
+  const choice = pickerChoice(p);
+  const changed = !sameAvatar(reg, choice);
+  const valid = p.mode !== 'nft' || (!!p.token && (!p.tokens || p.tokens.some(t => t.index === p.token)));
+  const desc = {
+    auto: 'Shows your NFT if one is already saved, then your Gravatar, then an identicon.',
+    nft: 'Shows the NFT you choose while your wallet owns it; otherwise an identicon.',
+    gravatar: 'Uses the email hash recorded on your Xahau account. If there is no Gravatar, an identicon is shown.',
+    identicon: 'Shows a colored icon generated from your wallet address.',
+  };
+  let tokens = '';
+  if (p.mode === 'nft') {
+    if (p.loading && !p.tokens) tokens = '<p class="small muted">Loading your NFTs…</p>';
+    else if (p.tokens) {
+      tokens = p.tokens.length ? '<div class="avatar-nfts">' + p.tokens.map(t => {
+        const m = p.images[t.index] || {};
+        const uri = decodeTokenUri(t);
+        const label = m.name || uri || t.index;
+        return '<button type="button" class="avatar-nft ' + (p.token === t.index ? 'selected' : '') +
+          '" data-avatar-token="' + esc(t.index) + '" aria-pressed="' + (p.token === t.index) + '" title="' + esc(uri) + '">' +
+          (m.image ? '<img src="' + esc(m.image) + '" alt="" referrerpolicy="no-referrer">' :
+            '<span class="avatar-nft-empty">' + (m.loaded ? 'Image unavailable' : 'Loading…') + '</span>') +
+          '<span class="avatar-nft-name">' + esc(label) + '</span></button>';
+      }).join('') + '</div>' : '<p class="small muted">This wallet owns no Xahau URIToken NFTs.</p>';
+    }
+  }
+  return '<div class="card avatar-settings" id="avatar-settings" data-live="avatar-settings" style="margin-top:12px">' +
+    '<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">' + avatarHtml(S.wallet.address) + '<h3>Avatar</h3></div>' +
+    '<div class="avatar-modes">' + Object.entries(labels).map(([id, label]) =>
+      '<button type="button" class="btn secondary ' + (p.mode === id ? 'selected' : '') + '" data-avatar-mode="' + id +
+      '" aria-pressed="' + (p.mode === id) + '"' + (S.registering ? ' disabled' : '') + '>' + labels[id] + '</button>').join('') + '</div>' +
+    '<p class="small muted" style="margin:8px 0">' + desc[p.mode] + '</p>' + tokens +
+    (p.error ? '<p class="small warn-text">' + esc(p.error) + '</p>' : '') +
+    '<p class="small muted" id="avatar-cost" style="margin:8px 0">Each change publishes one registration transaction. ' +
+      (p.fee !== null ? 'Estimated cost: ' + exactXah(p.fee) + '.' : 'A registration currently costs about 0.0044 XAH.') +
+      ' Your choice is public and remains on the ledger.</p>' +
+    '<button type="button" class="btn secondary" id="btn-save-avatar"' +
+      (!changed || !valid || S.registering ? ' disabled' : '') + '>' +
+      (S.registering ? 'Publishing…' : 'Save avatar') + '</button></div>';
+}
+function updateAvatarSettings() {
+  const el = document.getElementById('avatar-settings');
+  if (!el || !S.wallet) return;
+  const t = document.createElement('template');
+  t.innerHTML = renderAvatarSettings();
+  if (el.innerHTML !== t.content.firstElementChild.innerHTML) {
+    el.innerHTML = t.content.firstElementChild.innerHTML;
+    wireAvatarSettings();
+  }
+}
+async function prepareAvatarPicker(loadTokens = false) {
+  const p = avatarPicker();
+  const w = S.wallet;
+  if (loadTokens && !p.tokens) {
+    p.loading = true;
+    p.error = '';
+  }
+  updateAvatarSettings();
+  const feeTask = (async () => {
+    try {
+      const reg = directory.get(w.address);
+      const selected = pickerChoice(p);
+      // Estimate with the chosen fields; use a placeholder NFT ID only to size an unselected NFT.
+      const estimate = selected.avatarMode === 'nft' && !selected.uriTokenId
+        ? { avatarMode: 'nft', uriTokenId: '0'.repeat(64) } : selected;
+      const r = await submitInvoke(w, { ...registrationTx(S.id, reg?.nick || '', estimate), estimateOnly: true });
+      p.fee = r.fee;
+    } catch {}
+    if (S.avatarPicker === p) updateAvatarSettings();
+  })();
+  if (loadTokens && !p.tokens) {
+    try {
+      p.tokens = await listOwnedTokens(w.address);
+      p.loading = false;
+      if (S.avatarPicker !== p) return;
+      updateAvatarSettings();
+      let next = 0;
+      const worker = async () => {
+        while (next < p.tokens.length && S.avatarPicker === p) {
+          const t = p.tokens[next++];
+          const m = await nftImage(t);
+          p.images[t.index] = { ...m, loaded: true };
+          updateAvatarSettings();
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    } catch (e) {
+      p.error = e.message || String(e);
+    } finally {
+      p.loading = false;
+      if (S.avatarPicker === p) updateAvatarSettings();
+    }
+  }
+  await feeTask;
+}
+function wireAvatarSettings() {
+  const root = document.getElementById('avatar-settings');
+  if (!root) return;
+  if (!S.wallet) return;
+  const p = avatarPicker();
+  if (!p.prepared) {
+    p.prepared = true;
+    setTimeout(() => { if (S.avatarPicker === p) prepareAvatarPicker(p.mode === 'nft'); }, 0);
+  }
+  for (const el of root.querySelectorAll('[data-avatar-mode]')) {
+    el.onclick = () => {
+      p.mode = el.getAttribute('data-avatar-mode');
+      updateAvatarSettings();
+      prepareAvatarPicker(p.mode === 'nft');
+    };
+  }
+  for (const el of root.querySelectorAll('[data-avatar-token]')) {
+    el.onclick = () => {
+      p.token = el.getAttribute('data-avatar-token');
+      updateAvatarSettings();
+    };
+  }
+  const save = root.querySelector('#btn-save-avatar');
+  if (save) save.onclick = async () => {
+    const choice = pickerChoice(p);
+    try {
+      await publishRegistration(directory.get(S.wallet.address)?.nick || '', choice);
+    } catch (e) { setStatus(e.message || String(e), true); }
+  };
 }
 
 async function checkMyRegistration() {
@@ -1367,7 +1531,7 @@ function peopleResults() {
     '</span></div>';
   if (S.directoryError) html += '<div class="banner err">' + esc(S.directoryError) + '</div>';
   html += people.map(r =>
-    '<div class="chat" data-person="' + esc(r.addr) + '" data-open-peer="' + esc(r.addr) + '"><div class="avatar">' + esc(publicName(r.addr, r.addr)[0].toUpperCase()) + '</div>' +
+    '<div class="chat" data-person="' + esc(r.addr) + '" data-open-peer="' + esc(r.addr) + '">' + avatarHtml(r.addr) +
     '<div class="chatbody"><div class="line"><span class="name">' + esc(publicName(r.addr, shortAddr(r.addr))) + '</span>' + ic('lock', 'lock') + '</div>' +
     '<div class="preview">' + esc(shortAddr(r.addr)) + (S.sessions[r.addr]?.nickname ? ' · saved as ' + esc(S.sessions[r.addr].nickname) : '') + '</div></div></div>'
   ).join('');
@@ -1375,10 +1539,6 @@ function peopleResults() {
   return html;
 }
 
-function peerInitial(addr) {
-  const n = peerName(addr);
-  return (n[0] || 'R').toUpperCase();
-}
 
 function previewText(m) {
   if (!m) return 'No messages yet';
@@ -1445,7 +1605,7 @@ function conversationRows(convos) {
   const visible = convos.filter(c => !c.hidden);
   const hidden = convos.filter(c => c.hidden);
   const row = (c, idx) =>
-    '<div class="chat" ' + (c.isGroup ? 'data-open-group="' : 'data-open-peer="') + esc(c.addr) + '"><div class="avatar av' + ((idx % 4) + 1) + '">' + esc(c.isGroup ? '#' : peerInitial(c.addr)) + '</div>' +
+    '<div class="chat" ' + (c.isGroup ? 'data-open-group="' : 'data-open-peer="') + esc(c.addr) + '">' + (c.isGroup ? '<div class="avatar av' + ((idx % 4) + 1) + '">#</div>' : avatarHtml(c.addr)) +
     '<div class="chatbody"><div class="line"><span class="name">' + esc(c.name) + '</span>' +
     (c.isGroup ? '<span class="g-tag">' + (c.isPublic ? 'Public' : 'Group') + '</span>' : ic('lock')) +
     (c.muted ? '<span class="small muted">🔇</span>' : '') +
@@ -1768,9 +1928,9 @@ function groupModerationInfo(grp, isAdmin) {
   const others = [...users].filter(u => !(grp.members || []).includes(u) && canModerate(grp, u) && !isGroupBanned(grp, u));
   const banned = grp.banned || [];
   return (isAdmin && others.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Other users who posted</div>' +
-      others.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+      others.map(u => '<div class="row"><span class="mono person-label">' + avatarHtml(u, 'avatar-sm') + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
     (banned.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Banned users (' + banned.length + ')</div>' +
-      banned.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+      banned.map(u => '<div class="row"><span class="mono person-label">' + avatarHtml(u, 'avatar-sm') + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
     '<p class="small muted" style="margin:8px 0">A ban is signed by a group admin. Orbit Chat hides the banned user\'s past and future messages for everyone. Their transactions and messages remain on the ledger forever.</p>' +
     '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">' +
     '<button type="button" class="btn secondary" data-group-action="hide" ' + (S.groupBusy ? 'disabled' : '') + '>Delete group (for me)</button>' +
@@ -1847,7 +2007,7 @@ function renderModal() {
           '<div style="display:flex;gap:4px"><button type="button" class="hide-chat" data-approve-req="' + esc(r.addr) + '">Approve</button><button type="button" class="hide-chat" data-reject-req="' + esc(r.addr) + '">Reject</button></div></div>').join('') +
         '</div>' : '') +
       '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Members (' + (grp.members?.length || 0) + ')</div>' +
-      ((grp.members || []).map(m => '<div class="row"><span class="mono">' + esc(peerName(m)) + ((grp.admins || []).includes(m) ? ' · Admin' : '') + '</span>' +
+      ((grp.members || []).map(m => '<div class="row"><span class="mono person-label">' + avatarHtml(m, 'avatar-sm') + esc(peerName(m)) + ((grp.admins || []).includes(m) ? ' · Admin' : '') + '</span>' +
         (isAdmin && m !== S.wallet.address ? '<span style="display:flex;gap:4px">' + '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' + moderationButton(grp, m) + '</span>' : '') + '</div>').join('') || '<p class="small muted">Open public group</p>') +
       '</div>' +
       (hiddenList.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Hidden users (this device)</div>' +
@@ -2092,7 +2252,7 @@ function render(background = false) {
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
       '<p class="small muted" style="margin:8px 0 10px">Leave empty to remove your public nickname. Saving publishes a new registration.</p>' +
       '<button class="btn secondary" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Save public nickname') + '</button>' +
-      '</form>' + banner +
+      '</form>' + banner + renderAvatarSettings() +
       '<div class="card history-card" style="margin-top:12px">' +
       '<h3>Security &amp; History Mode</h3>' +
       '<label class="toggle"><span>Enhanced security (forward secrecy)</span><input type="checkbox" id="enhanced-security" role="switch" ' + (S.enhancedSecurity ? 'checked' : '') + '></label>' +
@@ -2121,6 +2281,7 @@ function render(background = false) {
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
       ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. Import the file or paste the data on another device with the same wallet key; the embedded xahauwin page uses copy and paste. Export and import are free.'],
+      ['Avatars', 'Avatars show the NFT, Gravatar or identicon you choose; if none is chosen, the app tries an owned NFT, then Gravatar, then an identicon generated from the address. If your chosen NFT is no longer yours or Gravatar is unavailable, an identicon replaces it. Loading NFT images or Gravatar contacts the server hosting the image. Changing your avatar costs one registration fee.'],
       ['Public nickname', 'Optional and non-unique. Everyone can see it with the end of your address, such as MAG·Vr. Change or remove it in Wallet & Settings by publishing a new registration. Private nicknames stay on your device unless exported. Nickname search covers recent app transactions; use a full address to find anyone else.'],
       ['Cost per message', 'Each message costs a Xahau transaction fee. A short message currently costs about 0.00024 XAH; a new encrypted conversation costs about 0.0015 XAH. Longer messages, archiving and network conditions can increase the fee. Reading messages costs nothing.'],
     ];
@@ -2133,7 +2294,7 @@ function render(background = false) {
     const sess = S.sessions[peer];
     body = '<div class="chathead">' +
       '<button class="back" id="btn-back">' + ic('back') + '</button>' +
-      '<div class="avatar">' + esc(peerInitial(peer)) + '</div>' +
+      avatarHtml(peer) +
       '<div data-live="chat-peer" style="flex:1;min-width:0"><div class="line"><span class="name" style="font-size:15px">' + esc(peerName(peer)) + '</span>' + ic('lock', 'lock') + '</div>' +
       '<div class="mono muted" style="font-size:10px;margin-top:2px">' + esc(shortAddr(peer)) + (sess ? ' · DR step ' + (sess.dhSteps || 0) : '') + '</div></div>' +
       '<button type="button" class="hide-chat" id="btn-delete-chat">Delete chat</button>' +
@@ -2191,8 +2352,9 @@ function render(background = false) {
       (bannedMsgs.length ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
       ((msgs.map(m =>
         '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' +
-        (!m.out ? '<div class="sender"><span>' + esc(peerName(m.from)) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
+        (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
           (canModerate(grp, m.from) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
+        (m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc('You') + '</span></div>' : '') +
         esc(m.text) +
         '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>'
       ).join('') || '<div class="day">' + (bannedMsgs.length ? 'No visible messages in this group.' : 'No messages in this group yet.') + '</div>')) +
@@ -2218,6 +2380,7 @@ function render(background = false) {
       const follow = isMessages && current.scrollHeight - current.scrollTop - current.clientHeight < 80;
       current.innerHTML = next.innerHTML;
       wirePeerLinks(current);
+      if (current.id === 'avatar-settings') wireAvatarSettings();
       if (follow) current.scrollTop = current.scrollHeight;
     }
     for (const selector of ['#reg-form button[type=submit]', '#nick-form button[type=submit]', '.send', '#group-send-form #inp-msg']) {
@@ -2263,6 +2426,7 @@ function render(background = false) {
 }
 
 function wireEvents() {
+  wireAvatarSettings();
   const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
   on('btn-create', 'click', async () => {
     try {

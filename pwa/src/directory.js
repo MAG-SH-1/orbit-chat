@@ -41,12 +41,17 @@ export function parseRegistration(entry) {
     kemPub = b.slice(0, 1184);
     legacy = true;
   } else return null;
+  const modeHex = param(tx, 'AvatarMode');
+  const mode = modeHex ? fromUtf8(fromHex(modeHex)) : '';
+  const token = (param(tx, 'URITokenID') || '').toUpperCase();
   return {
     addr: tx.Account,
     xPub,
     kemPub,
     nick,
     legacy,
+    ...(['nft', 'gravatar', 'identicon'].includes(mode) ? { avatarMode: mode } : {}),
+    ...(/^[0-9A-F]{64}$/.test(token) ? { uriTokenId: token } : {}),
     regTxHash: tx.hash || entry.hash,
     ledger: tx.ledger_index ?? tx.inLedger ?? entry.ledger_index ?? 0,
     index: entry.meta?.TransactionIndex ?? 0,

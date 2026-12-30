@@ -78,6 +78,13 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;padding:8px 0;border-bottom:1px solid #1a2850}
 .row:last-child{border:0}.row .k{color:#8a98bb}
 .top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.user-avatar{overflow:hidden}.user-avatar img{width:100%;height:100%;object-fit:cover}.user-avatar svg{width:100%;height:100%;fill:none;stroke:none}
+.avatar.avatar-sm{width:26px;height:26px;display:inline-flex}.person-label{display:inline-flex;align-items:center;gap:7px;min-width:0;overflow-wrap:anywhere}
+.avatar-modes{display:grid;grid-template-columns:repeat(4,1fr);gap:5px}.avatar-modes .btn{padding:6px 2px;font-size:11px;min-height:36px}
+.avatar-modes .selected,.avatar-nft.selected{border-color:#8fb4ff;background:#1c3c7c;outline:1px solid #8fb4ff}
+.avatar-nfts{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}.avatar-nft{min-width:0;padding:5px;border:1px solid #35519a;border-radius:10px;background:#0e1c42;color:#dfe8ff;display:flex;flex-direction:column;gap:4px}
+.avatar-nft img,.avatar-nft-empty{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px}.avatar-nft-empty{display:flex;align-items:center;justify-content:center;font-size:10px;color:#8fb4ff;text-align:center}
+.avatar-nft-name{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}
 .avatar{width:42px;height:42px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:600;font-size:15px;flex:none;background:linear-gradient(145deg,#254c9b,#17264f);border:1px solid #466cba;color:#e8f0ff}
 .me{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0;padding:10px 12px;border:1px solid #23345f;background:#0b1430cc;border-radius:12px}
 .keybtn{background:#b91c1c;border:1px solid #ff5a5a;border-radius:7px;padding:6px 9px;color:#fff;font-size:11.5px;font-weight:600;display:flex;align-items:center;gap:4px}
