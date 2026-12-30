@@ -62,6 +62,20 @@ export function openNoteFromPeer(myXPriv, groupAddr, senderAddr, data) {
   return fromUtf8(xchacha20poly1305(key, nonce, aad).decrypt(data.slice(56)));
 }
 
+export function sealGroupRestore(w, peer) {
+  const time = new Uint8Array(4);
+  new DataView(time.buffer).setUint32(0, Math.floor(Date.now() / 1000));
+  return seal(w, 'ledger-archive-v1', concat(decodeAddress(peer), time), utf8('OrbitChat-restore-group-v1:' + w.address));
+}
+export function openDeletionMarker(w, data) {
+  try { return { peer: openDeletion(w, data), restore: false }; }
+  catch {
+    const plain = open(w, 'ledger-archive-v1', data, utf8('OrbitChat-restore-group-v1:' + w.address));
+    if (plain.length !== 24) throw new Error('Invalid deletion marker.');
+    return { peer: encodeAddress(plain.slice(0, 20)), restore: true };
+  }
+}
+
 export function createBackup(w, payload) {
   const aad = utf8('OrbitChat-backup-v1:' + w.address);
   const data = seal(w, 'history-backup-v1', utf8(JSON.stringify(payload)), aad);

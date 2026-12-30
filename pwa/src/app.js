@@ -16,11 +16,12 @@ import {
 import { openStore } from './store.js';
 import {
   sealArchive, openArchive, sealPairKem, openPairKem,
-  sealDeletion, openDeletion, createBackup, readBackup
+  sealDeletion, openDeletion, sealGroupRestore, openDeletionMarker, createBackup, readBackup
 } from './archive.js';
 import {
   DEFAULT_GROUP, ensureDefaultGroup, recoverCreatedGroupsFromOwn,
   createGroup, postGroupState, sendGroupMessage, sendJoinRequest,
+  isGroupBanned, postGroupBan, recordGroupBan, closeGroup,
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
@@ -126,14 +127,19 @@ async function initWallet(w) {
   S.readMarkers = { ...(rm?.markers || {}) };
   S.readInitialized = !!rm;
   if (S.pendingInviteLink) {
-    applyJoinedGroup(S.pendingInviteLink);
+    S.bootGroupJoin = S.pendingInviteLink;
     S.pendingInviteLink = null;
-    await saveGroups();
   }
   const hiddenSettings = await S.store.get('meta', 'hidden-chats');
   S.hiddenChats = { ...(hiddenSettings?.peers || {}) };
   S.unhiddenChats = { ...(hiddenSettings?.unhidden || {}) };
   S.deletedChats = deletionMap(S.historyCache.deletes || []);
+  if (S.bootGroupJoin) {
+    const boot = S.bootGroupJoin;
+    S.bootGroupJoin = null;
+    if (groupPersonallyDeleted(boot.addr)) S.deferredGroupJoin = boot;
+    else { applyJoinedGroup(boot); await saveGroups(); }
+  }
   S.hideMarks = { ...(hiddenSettings?.marks || {}) };
   S.showHidden = false;
   S.emojiOpen = false;
@@ -285,6 +291,7 @@ function wirePeerLinks(scope) {
       const peer = el.getAttribute('data-hide');
       if (isChatHidden(peer)) {
         delete S.hiddenChats[peer];
+        if (S.groups[peer]) { S.groups[peer].hidden = false; saveGroups().catch(console.warn); }
         S.unhiddenChats[peer] = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
       } else {
         S.hiddenChats[peer] = lastIncoming(peer);
@@ -332,14 +339,14 @@ function wirePeerLinks(scope) {
       const m = S.messages.find(x => x.txHash === h);
       const ctrl = m && parseGroupControl(m.text);
       if (!ctrl || ctrl._oc !== 'ginv') return;
-      const grp = joinGroupFromParams({ addr: ctrl.g, secretB64: ctrl.k, epoch: ctrl.e || 1, name: ctrl.n, desc: ctrl.d, isPublic: !!ctrl.p });
-      S.groups[grp.addr] = { ...(S.groups[grp.addr] || {}), ...grp, keys: { ...(S.groups[grp.addr]?.keys || {}), ...grp.keys }, left: false };
+      if (!await joinGroup({ addr: ctrl.g, name: ctrl.n, desc: ctrl.d, secretB64: ctrl.k, epoch: ctrl.e || 1, isPublic: !!ctrl.p, admin: ctrl.a || m.from })) return;
       await saveGroups();
-      S.activeGroup = grp.addr;
+      S.activeGroup = ctrl.g;
       S.screen = 'group';
-      markRead(grp.addr);
+      markRead(ctrl.g);
+      setStatus('Joined group ' + (ctrl.n || shortAddr(ctrl.g)) + ' ✓');
       render();
-      syncNow();
+      syncAll();
     };
   }
   for (const el of scope.querySelectorAll('[data-decline-inv]')) {
@@ -347,9 +354,21 @@ function wirePeerLinks(scope) {
       const h = el.getAttribute('data-decline-inv');
       if (!h) return;
       S.declinedInvites[h] = true;
-      await saveGroups();
+      await S.store.put('meta', { key: 'declined-invites', items: S.declinedInvites }).catch(console.warn);
       render();
     };
+  }
+  for (const el of scope.querySelectorAll('[data-group-menu]')) {
+    el.onclick = () => openGroupMessageMenu(el.getAttribute('data-group-menu'));
+  }
+  for (const el of scope.querySelectorAll('[data-reveal-banned]')) {
+    el.onclick = () => {
+      S.revealBanned = { ...(S.revealBanned || {}), [S.activeGroup]: !S.revealBanned?.[S.activeGroup] };
+      render();
+    };
+  }
+  for (const el of scope.querySelectorAll('[data-group-action]')) {
+    el.onclick = () => askGroupAction(el.getAttribute('data-group-action'), el.getAttribute('data-user') || '');
   }
   for (const el of scope.querySelectorAll('[data-hide-user]')) {
     el.onclick = async () => {
@@ -363,6 +382,38 @@ function wirePeerLinks(scope) {
     };
   }
 }
+
+function openGroupMessageMenu(user) {
+  if (S.screen !== 'group' || !S.groups[S.activeGroup] || S.groupBusy) return;
+  S.groupAction = { type: 'menu', user, addr: S.activeGroup };
+  S.modal = 'group-action';
+  render();
+}
+(() => {
+  let timer = null, startX = 0, startY = 0;
+  const cancel = () => { if (timer) clearTimeout(timer); timer = null; };
+  const menuTarget = e => {
+    if (S.screen !== 'group' || !(e.target instanceof Element)) return null;
+    if (e.target.closest('button')) return null;
+    return e.target.closest('#msg-list [data-group-user]');
+  };
+  document.addEventListener('pointerdown', e => {
+    cancel();
+    const el = menuTarget(e);
+    if (!el) return;
+    startX = e.clientX; startY = e.clientY;
+    timer = setTimeout(() => { timer = null; openGroupMessageMenu(el.getAttribute('data-group-user')); }, 550);
+  });
+  document.addEventListener('pointermove', e => { if (Math.abs(e.clientX - startX) + Math.abs(e.clientY - startY) > 12) cancel(); });
+  document.addEventListener('pointerup', cancel);
+  document.addEventListener('pointercancel', cancel);
+  document.addEventListener('contextmenu', e => {
+    const el = menuTarget(e);
+    if (!el) return;
+    e.preventDefault(); cancel();
+    openGroupMessageMenu(el.getAttribute('data-group-user'));
+  });
+})();
 
 const parseParam = param;
 const fingerprint = k => toHex(sha256(k.xPub)) + ':' + toHex(sha256(k.kemPub));
@@ -581,7 +632,10 @@ async function readUserHistory() {
     if (deletes.has(h)) continue;
     try {
       const data = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4344')?.Memo?.MemoData;
-      if (data) deletes.set(h, { h, peer: openDeletion(w, fromHex(data)), pos: position(entry) });
+      if (data) {
+        const marker = openDeletionMarker(w, fromHex(data));
+        deletes.set(h, { h, ...marker, pos: position(entry) });
+      }
     } catch (err) { console.warn('Could not read deletion marker', h); }
   }
   const recoveredGroups = recoverCreatedGroupsFromOwn(w, own, S.groups);
@@ -682,7 +736,7 @@ function unreadCount(addr) {
   let n = 0;
   for (const m of S.messages) {
     if (m.peerAddr !== addr || m.out) continue;
-    if (m.isGroup && S.hiddenUsers[m.from]) continue;
+    if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from))) continue;
     if (beforePos([m.ledger || 0, m.index || 0], mark) > 0) n++;
   }
   return n;
@@ -695,7 +749,7 @@ function totalUnread() {
     if (!chatDeleted(addr, activity)) total += unreadCount(addr);
   }
   for (const grp of Object.values(S.groups)) {
-    if (!grp.left && !grp.muted) total += unreadCount(grp.addr);
+    if (!groupUnavailable(grp) && !grp.muted) total += unreadCount(grp.addr);
   }
   return total;
 }
@@ -704,6 +758,9 @@ function applyJoinedGroup(info) {
   if (existing) {
     existing.left = false;
     existing.hidden = false;
+    existing.joinedAt = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
+    delete S.hiddenChats[info.addr];
+    saveHidden().catch(console.warn);
     if (info.name && (!existing.name || existing.name === 'Group')) existing.name = info.name;
     if (info.desc && !existing.desc) existing.desc = info.desc;
     existing.keys[info.epoch || 1] = info.secretB64;
@@ -729,11 +786,97 @@ function applyJoinedGroup(info) {
     };
   }
 }
+let groupMarkers = {};
 function deletionMap(deletes) {
   const map = {};
-  for (const e of deletes)
+  groupMarkers = {};
+  for (const e of deletes) {
+    if (!groupMarkers[e.peer] || beforePos(e.pos, groupMarkers[e.peer].pos) > 0) groupMarkers[e.peer] = e;
     if (!map[e.peer] || beforePos(e.pos, map[e.peer]) > 0) map[e.peer] = e.pos;
+  }
+  for (const [addr, e] of Object.entries(groupMarkers)) if (e.restore) delete map[addr];
   return map;
+}
+function groupPersonalMarker(addr) {
+  const d = groupMarkers[addr];
+  return d && !d.restore ? d : null;
+}
+function groupPersonallyDeleted(addr) {
+  const d = groupPersonalMarker(addr);
+  if (!d) return false;
+  const grp = S.groups[addr];
+  for (const m of S.messages) {
+    if (m.isGroup || m.unavailable || m.out) continue;
+    if (beforePos([m.ledger || 0, m.index || 0], d.pos) <= 0) continue;
+    const c = parseGroupControl(m.text);
+    if (c?._oc === 'ginv' && c.g === addr && (grp?.admins || []).includes(m.from)) return false;
+  }
+  return true;
+}
+function groupUnavailable(grp) {
+  return !grp || !!grp.closed || !!grp.left || groupPersonallyDeleted(grp.addr);
+}
+function restoreGroupInvites() {
+  let changed = false;
+  for (const m of S.messages) {
+    if (m.isGroup || m.unavailable || m.out) continue;
+    const c = parseGroupControl(m.text);
+    if (!c || c._oc !== 'ginv') continue;
+    const d = groupPersonalMarker(c.g), grp = S.groups[c.g];
+    if (!d || !grp || grp.closed || !(grp.admins || []).includes(m.from)) continue;
+    if (beforePos([m.ledger || 0, m.index || 0], d.pos) <= 0) continue;
+    if (grp.restoredInvite === m.txHash) continue;
+    if (!grp.keys[c.e]) grp.keys[c.e] = c.k;
+    if (c.e >= (grp.epoch || 1)) {
+      grp.epoch = c.e;
+      grp.keys[c.e] = c.k;
+      delete grp.removedEpoch;
+    }
+    if (grp.keys[grp.epoch]) delete grp.removedEpoch;
+    grp.left = false;
+    grp.lastLedger = -1;
+    grp.restoredInvite = m.txHash;
+    changed = true;
+  }
+  return changed;
+}
+async function joinGroup(info) {
+  const existing = S.groups[info.addr];
+  if (existing?.closed) { setStatus('This group was deleted by an admin.', true); return false; }
+  if (isGroupBanned(existing, S.wallet.address)) { setStatus('You are banned in this group.', true); return false; }
+  if (groupPersonallyDeleted(info.addr)) {
+    const w = S.wallet;
+    let locked = false;
+    if (S.groupBusy) return false;
+    S.groupBusy = true;
+    try {
+      await lockHistory(); locked = true;
+      setStatus('Restoring group on your devices…');
+      const res = await submitInvoke(w, {
+        destination: APP_ACCOUNT,
+        hookParameters: [{ name: utf8('OP'), value: utf8('DEL') }],
+        memos: [{ type: utf8('OCD'), data: sealGroupRestore(w, info.addr) }],
+      });
+      if (S.wallet !== w) return false;
+      S.balanceDrops -= Number(res.fee || 0);
+      addGroupMarker(res, info.addr, true);
+      await S.store.put('meta', S.historyCache).catch(console.warn);
+    } catch (err) {
+      setStatus('Could not restore group: ' + (err.message || err), true);
+      return false;
+    } finally {
+      if (locked) unlockHistory();
+      S.groupBusy = false;
+    }
+  }
+  applyJoinedGroup(info);
+  return true;
+}
+function addGroupMarker(res, peer, restore = false) {
+  const cache = S.historyCache;
+  const entry = { h: res.hash, peer, pos: [res.ledger, res.index || 0], ...(restore ? { restore: true } : {}) };
+  cache.deletes = [...(cache.deletes || []).filter(e => e.h !== res.hash), entry];
+  S.deletedChats = deletionMap(cache.deletes);
 }
 function chatDeleted(peer, activity) {
   const deleted = S.deletedChats[peer];
@@ -753,7 +896,26 @@ function chatActivity() {
     add(e.from === S.wallet.address ? e.to : e.from, e.h, e.date, e.ledger, e.index);
   return activity;
 }
+function isGroupHidden(grp) {
+  if (grp.hidden) return true;
+  let last = null;
+  for (const m of S.messages) {
+    if (m.isGroup && m.peerAddr === grp.addr &&
+        (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
+  }
+  const manual = S.hiddenChats[grp.addr];
+  if (manual) {
+    const at = lastIncoming(grp.addr);
+    if (beforePos(at, manual) <= 0) {
+      const deleted = S.deletedChats[grp.addr];
+      if (!deleted || (S.hideMarks[grp.addr] && beforePos(S.hideMarks[grp.addr], deleted) >= 0)) return true;
+    }
+  }
+  const date = last?.date || grp.createdAt || 0;
+  return !!(date && Date.now() / 1000 - RIPPLE_EPOCH - Math.max(date, S.unhiddenChats[grp.addr] || 0, grp.joinedAt || 0) > 432000);
+}
 function isChatHidden(peer, activity = chatActivity()) {
+  if (S.groups[peer]) return isGroupHidden(S.groups[peer]);
   const recent = activity.get(peer);
   const deleted = S.deletedChats[peer];
   const manual = !!S.hiddenChats[peer] && (!deleted ||
@@ -765,7 +927,8 @@ function lastIncoming(peer) {
   let pos = [0, 0];
   for (const m of S.messages) {
     const at = [m.ledger || 0, m.index || 0];
-    if (m.from === peer && m.to === S.wallet.address && m.from !== m.to && beforePos(at, pos) > 0) pos = at;
+    if (((m.isGroup && m.peerAddr === peer && S.groups[peer]) ||
+         (m.from === peer && m.to === S.wallet.address && m.from !== m.to)) && beforePos(at, pos) > 0) pos = at;
   }
   return pos;
 }
@@ -829,13 +992,14 @@ async function syncAll() {
     if (S.wallet !== w) return;
     if (data.recoveredGroups) await saveGroups();
     await saveHistory(data.cache, data);
+    if (restoreGroupInvites()) await saveGroups();
 
     // Sync active groups via each group account's own account_tx (scalable).
     const unavail = new Set(S.messages.filter(m => m.isGroup && m.unavailable).map(m => m.txHash));
     let groupsChanged = false;
     for (const grp of Object.values(S.groups)) {
       if (S.wallet !== w) return;
-      if (grp.left) continue;
+      if (groupUnavailable(grp)) continue;
       try {
         const res = await syncGroup(w, S.id, grp, S.seenTx, saveMessage, unavail);
         if (res.stateChanged) groupsChanged = true;
@@ -843,6 +1007,7 @@ async function syncAll() {
     }
     if (S.wallet !== w) return;
     if (groupsChanged) await saveGroups();
+    await refreshHidden();
 
     if (S.messages.length !== count || data.entries.length || groupsChanged) sortMessages();
 
@@ -859,6 +1024,20 @@ async function syncAll() {
 
     render(true);
     loadContactNames();
+    if (S.deferredGroupJoin) {
+      const info = S.deferredGroupJoin;
+      S.deferredGroupJoin = null;
+      setTimeout(async () => {
+        if (S.wallet !== w) return;
+        if (await joinGroup(info)) {
+          await saveGroups();
+          S.activeGroup = info.addr;
+          S.screen = 'group';
+          render();
+          syncAll();
+        }
+      }, 0);
+    }
   } catch (e) {
     console.warn('Sync error:', e);
   } finally {
@@ -1233,10 +1412,10 @@ function getConversationList() {
     };
   });
   for (const grp of Object.values(S.groups)) {
-    if (grp.left) continue;
+    if (groupUnavailable(grp)) continue;
     let last = null;
     for (const m of S.messages) {
-      if (m.isGroup && m.peerAddr === grp.addr && !S.hiddenUsers[m.from] &&
+      if (m.isGroup && m.peerAddr === grp.addr && !S.hiddenUsers[m.from] && !isGroupBanned(grp, m.from) &&
           (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
     }
     const time = last?.date || 0;
@@ -1251,7 +1430,7 @@ function getConversationList() {
       sortKey: time || (grp.isDefault ? 1 : 0),
       ledger: last?.ledger || 0,
       index: last?.index || 0,
-      hidden: !!grp.hidden,
+      hidden: isGroupHidden(grp),
       unread: unreadCount(grp.addr),
     });
   }
@@ -1273,7 +1452,7 @@ function conversationRows(convos) {
     '<span class="time">' + esc(c.time) + '</span></div>' +
     '<div class="preview"><span>' + esc(c.preview) + '</span></div></div>' +
     (c.unread > 0 ? '<span class="badge">' + c.unread + '</span>' : '') +
-    (c.isGroup ? '' : '<button type="button" class="hide-chat" data-hide="' + esc(c.addr) + '" aria-label="' + (c.hidden ? 'Unhide chat ' : 'Hide chat ') + esc(c.name) + '">' + (c.hidden ? 'Unhide' : 'Hide') + '</button>') +
+    '<button type="button" class="hide-chat" data-hide="' + esc(c.addr) + '" aria-label="' + (c.hidden ? 'Unhide ' : 'Hide ') + (c.isGroup ? 'group ' : 'chat ') + esc(c.name) + '">' + (c.hidden ? 'Unhide' : 'Hide') + '</button>' +
     '</div>';
   const expanded = S.showHidden || (S.search.trim() && hidden.length);
   return (visible.length ? visible.map(row).join('') : hidden.length ? '' :
@@ -1349,6 +1528,8 @@ async function doCreateGroup(name, desc, isPublic) {
 
 async function doInviteMember(grp, targetAddr) {
   if (S.groupBusy) return;
+  if (groupUnavailable(grp)) { setStatus('This group is deleted or unavailable.', true); return; }
+  if (isGroupBanned(grp, targetAddr)) { setStatus('This user is banned. Unban them before inviting them.', true); return; }
   if (!isValidAddress(targetAddr) || targetAddr === S.wallet.address) {
     setStatus('Enter a valid member Xahau address.', true);
     return;
@@ -1380,14 +1561,17 @@ async function doInviteMember(grp, targetAddr) {
   }
 }
 
-async function doRemoveMember(grp, targetAddr) {
+async function doRemoveMember(grp, targetAddr, ban = false) {
   if (S.groupBusy) return;
   S.groupBusy = true;
   setStatus('Rotating group key & removing member…');
   let locked = false;
+  let previous = null;
   try {
     await lockHistory();
     locked = true;
+    if (grp.closed) throw new Error('This group was deleted by an admin.');
+    previous = { epoch: grp.epoch, members: [...(grp.members || [])], keys: { ...grp.keys } };
     const newSecret = new Uint8Array(32);
     crypto.getRandomValues(newSecret);
     const newSecretB64 = toB64(newSecret);
@@ -1395,20 +1579,27 @@ async function doRemoveMember(grp, targetAddr) {
     grp.epoch = newEpoch;
     grp.keys[newEpoch] = newSecretB64;
     grp.members = (grp.members || []).filter(m => m !== targetAddr);
-    await postGroupState(S.wallet, grp, newSecret, S.enhancedSecurity);
+    const res = await postGroupState(S.wallet, grp, newSecret, S.enhancedSecurity, { banUser: ban ? targetAddr : null });
+    previous = null;
+    if (ban) {
+      recordGroupBan(grp, targetAddr, true, [res.ledger, res.index || 0]);
+      S.balanceDrops -= Number(res.fee || 0);
+    }
     const payload = JSON.stringify({
       _oc: 'gkey', g: grp.addr, n: grp.name, d: grp.desc || '',
       e: newEpoch, k: newSecretB64, p: grp.isPublic ? 1 : 0, a: S.wallet.address
     });
     for (const m of grp.members) {
-      if (m !== S.wallet.address) {
+      if (m !== S.wallet.address && !isGroupBanned(grp, m)) {
         try { await sendMessage(m, payload, { internal: true }); }
         catch (err) { console.warn('Could not redistribute key to', m, err); }
       }
     }
     await saveGroups();
-    setStatus('Member removed & key rotated to epoch ' + newEpoch + ' ✓');
+    setStatus((ban ? 'User banned & ' : 'Member removed & ') + 'key rotated to epoch ' + newEpoch + ' ✓');
+    return true;
   } catch (err) {
+    if (ban && previous) Object.assign(grp, previous);
     setStatus('Remove failed: ' + (err.message || err), true);
   } finally {
     if (locked) unlockHistory();
@@ -1417,22 +1608,178 @@ async function doRemoveMember(grp, targetAddr) {
   }
 }
 
+let catalogRequest = 0;
 async function doOpenCatalog(force = false) {
+  const request = ++catalogRequest;
   S.catalogLoading = true;
   S.catalogError = '';
   render();
   try {
-    S.catalog = await loadCatalog(S.store, force);
+    const catalog = await loadCatalog(S.store, force);
+    if (request === catalogRequest) S.catalog = catalog;
   } catch (err) {
-    S.catalogError = err.message || String(err);
+    if (request === catalogRequest) S.catalogError = err.message || String(err);
   } finally {
-    S.catalogLoading = false;
+    if (request === catalogRequest) {
+      S.catalogLoading = false;
+      render();
+    }
+  }
+}
+
+const exactXah = drops => (Number(drops || 0) / 1e6).toFixed(6) + ' XAH';
+function canModerate(grp, user) {
+  return !!grp && !grp.closed && !!S.wallet && (grp.admins || []).includes(S.wallet.address) &&
+    user !== S.wallet.address && !(grp.admins || []).includes(user);
+}
+function moderationButton(grp, user) {
+  if (!canModerate(grp, user)) return '';
+  const banned = isGroupBanned(grp, user);
+  return '<button type="button" class="hide-chat" data-group-action="' + (banned ? 'unban' : 'ban') + '" data-user="' + esc(user) + '" ' +
+    (S.groupBusy ? 'disabled' : '') + '>' + (banned ? 'Unban' : 'Ban') + '</button>';
+}
+function groupDeleteTx(grp, w = S.wallet) {
+  return {
+    destination: APP_ACCOUNT,
+    hookParameters: [{ name: utf8('OP'), value: utf8('DEL') }],
+    memos: [{ type: utf8('OCD'), data: sealDeletion(w, grp.addr) }],
+  };
+}
+async function askGroupAction(type, user = '') {
+  const grp = S.groups[S.activeGroup];
+  if (!grp || S.groupBusy) return;
+  if (type === 'ban' || type === 'unban') { if (!canModerate(grp, user)) return; }
+  else if (type === 'close' && !(grp.admins || []).includes(S.wallet.address)) return;
+  const action = { type, user, addr: grp.addr, fee: null, error: '' };
+  S.groupAction = action;
+  S.modal = 'group-action';
+  render();
+  try {
+    let res;
+    if (type === 'ban' && !grp.isPublic) {
+      const next = { ...grp, epoch: (grp.epoch || 1) + 1, members: (grp.members || []).filter(m => m !== user) };
+      res = await postGroupState(S.wallet, next, new Uint8Array(32), S.enhancedSecurity, { banUser: user, estimateOnly: true });
+    } else if (type === 'ban' || type === 'unban') res = await postGroupBan(S.wallet, grp, user, type === 'ban', true);
+    else if (type === 'close') res = await closeGroup(S.wallet, grp, true);
+    else res = await submitInvoke(S.wallet, { ...groupDeleteTx(grp), estimateOnly: true });
+    action.fee = res.fee;
+  } catch (err) { action.error = err.message || String(err); }
+  if (S.groupAction === action && S.modal === 'group-action') render();
+}
+function renderGroupAction() {
+  const a = S.groupAction;
+  const grp = a && S.groups[a.addr];
+  if (!grp) return '';
+  const user = esc(peerName(a.user));
+  let title = '', text = '', extra = '', label = '';
+  const ledger = 'Their transactions and messages remain on the Xahau ledger forever. A modified client can still read or post messages.';
+  if (a.type === 'menu') {
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>' + user + '</h3>' +
+      '<div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">' +
+      (canModerate(grp, a.user) ? '<button type="button" class="btn key" data-group-action="' + (isGroupBanned(grp, a.user) ? 'unban' : 'ban') + '" data-user="' + esc(a.user) + '">' +
+        (isGroupBanned(grp, a.user) ? 'Unban user' : 'Ban user') + '</button>' : '') +
+      '<button type="button" class="btn secondary" id="btn-menu-hide-user">Hide user on this device</button>' +
+      '<button type="button" class="btn secondary" data-close-modal="1">Cancel</button></div></div></div>';
+  }
+  if (a.type === 'ban') {
+    title = 'Ban ' + user + '?';
+    label = 'Ban';
+    text = grp.isPublic
+      ? 'Orbit Chat will hide this user\'s past and future messages for everyone in ' + esc(grp.name) + ', and block this user from sending in the app. You can unban them later.'
+      : 'This removes ' + user + ' from ' + esc(grp.name) + ' and rotates the group key. The user will not receive the new key. Orbit Chat will hide their past and future messages.';
+    text += ' The banned address is public in the signed moderation record. ' + ledger;
+    if (!grp.isPublic) {
+      const n = (grp.members || []).filter(m => m !== a.user && m !== S.wallet.address && !isGroupBanned(grp, m)).length;
+      if (n) extra = ' Plus about ' + (S.enhancedSecurity ? '0.00024–0.0015' : '0.00015–0.0015') + ' XAH for each of ' + n + ' encrypted message(s) delivering the new key (first message to a person costs more).';
+    }
+  } else if (a.type === 'unban') {
+    title = 'Unban ' + user + '?'; label = 'Unban';
+    text = 'This user\'s messages will be visible again and they can send messages in Orbit Chat.' +
+      (grp.isPublic ? '' : ' They still need a new invitation to receive the current private group key.');
+  } else if (a.type === 'close') {
+    title = 'Delete group for everyone?'; label = 'Delete for everyone';
+    text = 'This permanently closes ' + esc(grp.name) + ' in Orbit Chat. The group disappears from every member\'s list and from the public catalog, and the app blocks new messages. This cannot be undone. Messages stay on the ledger forever. The ~1 XAH account reserve stays frozen because the group account is blackholed.' +
+      (grp.isDefault ? ' This is the general Orbit Chat used by everyone.' : '');
+  } else if (a.type === 'hide') {
+    title = 'Delete group for me?'; label = 'Delete for me';
+    text = 'This publishes an encrypted marker that hides ' + esc(grp.name) + ' on all your devices.' +
+      (grp.isPublic ? '' : ' You will also leave this private group; this does not rotate its key.') +
+      ' Other members are not affected. Messages stay on the ledger forever. A new invitation or rejoining restores the group. Rejoining by link or catalog publishes another encrypted marker, which costs about the same fee.';
+  }
+  const cost = a.fee !== null ? 'Estimated cost: ' + exactXah(a.fee) + '. ' + esc(extra) + ' Network conditions can change the final fee.' :
+    a.error ? 'Could not estimate the cost: ' + esc(a.error) : 'Estimating cost…';
+  return '<div class="modal-bg" data-close-modal="1"><div class="modal" id="group-action-dialog"><h3>' + title + '</h3>' +
+    '<p class="small muted" style="margin:10px 0">' + text + '</p>' +
+    '<p class="small" id="group-action-cost" style="margin:10px 0">' + cost + '</p>' +
+    '<div style="display:flex;gap:8px"><button type="button" class="btn secondary" id="btn-group-action-cancel" ' + (S.groupBusy ? 'disabled' : '') + '>Cancel</button>' +
+    '<button type="button" class="btn key" id="btn-group-action-confirm" ' + (S.groupBusy || a.fee === null ? 'disabled' : '') + '>' + label + '</button></div></div></div>';
+}
+async function confirmGroupAction() {
+  const a = S.groupAction;
+  const grp = a && S.groups[a.addr];
+  if (!grp || S.groupBusy || a.fee === null) return;
+  const w = S.wallet;
+  if (a.type === 'ban' && !grp.isPublic) {
+    if (!canModerate(grp, a.user)) return;
+    S.modal = null;
+    render();
+    await doRemoveMember(grp, a.user, true);
+    return;
+  }
+  S.groupBusy = true;
+  let locked = false;
+  render();
+  try {
+    await lockHistory(); locked = true;
+    if (grp.closed) throw new Error('This group was deleted by an admin.');
+    let res;
+    if (a.type === 'ban' || a.type === 'unban') {
+      if (!canModerate(grp, a.user)) throw new Error('Only a group admin can do this.');
+      res = await postGroupBan(w, grp, a.user, a.type === 'ban');
+      recordGroupBan(grp, a.user, a.type === 'ban', [res.ledger, res.index || 0]);
+    } else if (a.type === 'close') {
+      res = await closeGroup(w, grp);
+      grp.closed = true;
+      if (S.catalog) S.catalog = S.catalog.filter(g => g.addr !== grp.addr);
+    } else if (a.type === 'hide') {
+      res = await submitInvoke(w, groupDeleteTx(grp, w));
+      addGroupMarker(res, grp.addr);
+      await S.store.put('meta', S.historyCache).catch(console.warn);
+    }
+    S.balanceDrops -= Number(res?.fee || 0);
+    await saveGroups();
+    S.modal = null;
+    if (a.type === 'close' || a.type === 'hide') S.screen = 'chats';
+    else S.modal = 'group-info';
+    setStatus((a.type === 'ban' ? 'User banned' : a.type === 'unban' ? 'User unbanned' :
+      a.type === 'close' ? 'Group deleted for everyone' : 'Group deleted for you') + ' ✓ (' + exactXah(res.fee) + ')');
+  } catch (err) {
+    S.modal = 'group-info';
+    setStatus('Group action failed: ' + (err.message || err), true);
+  } finally {
+    if (locked) unlockHistory();
+    S.groupBusy = false;
     render();
   }
+}
+function groupModerationInfo(grp, isAdmin) {
+  const users = new Set((grp.members || []));
+  for (const m of S.messages) if (m.isGroup && m.peerAddr === grp.addr) users.add(m.from);
+  const others = [...users].filter(u => !(grp.members || []).includes(u) && canModerate(grp, u) && !isGroupBanned(grp, u));
+  const banned = grp.banned || [];
+  return (isAdmin && others.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Other users who posted</div>' +
+      others.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+    (banned.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Banned users (' + banned.length + ')</div>' +
+      banned.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+    '<p class="small muted" style="margin:8px 0">A ban is signed by a group admin. Orbit Chat hides the banned user\'s past and future messages for everyone. Their transactions and messages remain on the ledger forever.</p>' +
+    '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">' +
+    '<button type="button" class="btn secondary" data-group-action="hide" ' + (S.groupBusy ? 'disabled' : '') + '>Delete group (for me)</button>' +
+    (isAdmin ? '<button type="button" class="btn key" data-group-action="close" ' + (S.groupBusy ? 'disabled' : '') + '>Delete group (for everyone)</button>' : '') + '</div>';
 }
 
 function renderModal() {
   if (!S.modal) return '';
+  if (S.modal === 'group-action') return renderGroupAction();
   if (S.modal === 'create-group') {
     return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>Create Group</h3>' +
       '<p class="small muted" style="margin:8px 0">Each group is its own Xahau account, permanently blackholed right after creation so nobody controls it.</p>' +
@@ -1451,8 +1798,8 @@ function renderModal() {
       inner = '<p class="small warn-text" style="margin-bottom:8px">Public groups are readable by anyone. Their encryption key is public.</p>' +
         (S.catalogLoading ? '<div class="center small muted" style="padding:14px"><span class="loading"><i class="spinner"></i>Loading public groups…</span></div>' :
          S.catalogError ? '<div class="banner err">' + esc(S.catalogError) + '</div>' :
-         (S.catalog.map(g => {
-           const joined = S.groups[g.addr] && !S.groups[g.addr].left;
+         (S.catalog.filter(g => !S.groups[g.addr]?.closed).map(g => {
+           const joined = !groupUnavailable(S.groups[g.addr]);
            return '<div class="card" style="margin-bottom:8px"><div class="line"><span class="name">' + esc(g.name) + '</span><span class="g-tag">Public</span></div>' +
              '<div class="small muted" style="margin:4px 0">' + esc(g.desc || shortAddr(g.addr)) + '</div>' +
              '<button type="button" class="btn ' + (joined ? 'secondary' : '') + '" style="min-height:34px;padding:6px;font-size:12px" data-join-cat="' + esc(g.addr) + '">' + (joined ? 'Open group' : 'Join public group') + '</button></div>';
@@ -1501,11 +1848,12 @@ function renderModal() {
         '</div>' : '') +
       '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Members (' + (grp.members?.length || 0) + ')</div>' +
       ((grp.members || []).map(m => '<div class="row"><span class="mono">' + esc(peerName(m)) + ((grp.admins || []).includes(m) ? ' · Admin' : '') + '</span>' +
-        (isAdmin && m !== S.wallet.address ? '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' : '') + '</div>').join('') || '<p class="small muted">Open public group</p>') +
+        (isAdmin && m !== S.wallet.address ? '<span style="display:flex;gap:4px">' + '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' + moderationButton(grp, m) + '</span>' : '') + '</div>').join('') || '<p class="small muted">Open public group</p>') +
       '</div>' +
       (hiddenList.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Hidden users (this device)</div>' +
         hiddenList.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span><button type="button" class="hide-chat" data-unhide-user="' + esc(u) + '">Unhide</button></div>').join('') + '</div>' : '') +
       '<p class="small muted" style="margin:8px 0">Messages cannot be deleted from the ledger; hiding a user only hides their messages on this device.</p>' +
+      groupModerationInfo(grp, isAdmin) +
       '<div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn secondary" data-close-modal="1">Close</button>' +
       (!grp.isDefault ? '<button type="button" class="btn key" id="btn-leave-group">Leave group</button>' : '') + '</div></div></div>';
   }
@@ -1612,7 +1960,9 @@ const drafts = new Map();
 
 function currentView() {
   const target = S.screen === 'chat' ? S.activePeer : S.screen === 'group' ? S.activeGroup : '';
-  return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '');
+  const activeGrp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
+  const moderation = activeGrp ? ':' + Number(isGroupBanned(activeGrp, S.wallet?.address)) + Number(groupUnavailable(activeGrp)) : '';
+  return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '') + moderation;
 }
 function messageDraftKey(peer) {
   return (S.wallet?.address || '') + ':message:' + peer;
@@ -1640,6 +1990,13 @@ function clearDraft(id) {
 function render(background = false) {
   const root = document.getElementById('app');
   let body = '';
+  if (S.wallet && S.screen === 'group') {
+    const grp = S.groups[S.activeGroup];
+    if (grp && (grp.closed || groupPersonallyDeleted(grp.addr))) {
+      S.screen = 'chats';
+      S.modal = null;
+    }
+  }
 
   const banner = '<div class="banner-slot" data-live="banner">' + (S.errorMsg ? '<div class="banner err">' + esc(S.errorMsg) + '</div>' : '') +
                  (S.statusMsg ? '<div class="banner ok">' + esc(S.statusMsg) + '</div>' : '') + '</div>';
@@ -1712,7 +2069,7 @@ function render(background = false) {
       banner +
       '<div class="searchbox">' + ic('search') + '<input id="inp-search" placeholder="Search nickname or wallet address" autocomplete="off" value="' + esc(S.search) + '"></div>' +
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
-      '<div class="section"><span>Your chats &amp; groups</span><button type="button" class="help-link" id="btn-open-catalog" style="padding:0;font-size:11.5px">Public groups / Join</button><span id="chat-count" data-live="chat-count">' + convos.filter(c => !c.hidden).length + '</span></div>' +
+      '<div class="section" style="flex-wrap:wrap;gap:4px 12px"><span>Your chats &amp; groups</span><button type="button" class="help-link" id="btn-open-catalog" style="padding:0;font-size:11.5px">Public groups / Join</button><span id="chat-count" data-live="chat-count">' + convos.filter(c => !c.hidden).length + '</span></div>' +
       '<div class="scroll">' +
       
       '<div id="conversation-results" data-live="conversations">' + conversationRows(convos) + '</div>' +
@@ -1760,6 +2117,7 @@ function render(background = false) {
       ['Why older messages may be missing', 'The app changes encryption keys during a conversation and deletes old keys. Messages already decrypted are stored on that device. A new device discovers your chats automatically and shows a placeholder for messages it cannot decrypt. Messages received through the app account before direct delivery are available only if saved on that device or imported. Inside the xahauwin preview, browser storage may be unavailable; messages and encryption state may then be lost when the page closes.'],
       ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history. Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
       ['Groups', 'Each group is its own Xahau account (~1 XAH permanently locked reserve) that is blackholed right after creation so nobody controls it. Group messages use Signal-style Sender Keys (XChaCha20-Poly1305) ratcheted per sender. When an admin removes a member, the group secret rotates to a new epoch and is redistributed to remaining members via 1:1 messages; removed members cannot read new messages. Public groups publish their key in the catalog and are readable by anyone. Invite links and QR codes contain the group key in the URL fragment; anyone with the link can join and read. Messages cannot be deleted from the ledger; Mute and Hide user are local to your device.'],
+      ['Bans and deleting groups', 'Admins can ban and unban users. A ban is signed by an admin and hides that user\'s past and future messages in Orbit Chat for everyone. Anyone can choose to show hidden messages locally. Banned users cannot send through Orbit Chat. Banning someone in a private group also removes them and rotates the key. An admin can delete a group for everyone; any member can delete it only for themselves on all their devices. None of these actions deletes anything from the ledger: transactions and messages remain there forever, the group account reserve stays frozen, and a modified client could still read or post messages.'],
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
       ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. Import the file or paste the data on another device with the same wallet key; the embedded xahauwin page uses copy and paste. Export and import are free.'],
@@ -1787,7 +2145,7 @@ function render(background = false) {
         const ctrl = !m.unavailable && parseGroupControl(m.text);
         let content = esc(m.text);
         if (ctrl && ctrl._oc === 'ginv') {
-          const joined = S.groups[ctrl.g] && !S.groups[ctrl.g].left && S.groups[ctrl.g].keys?.[ctrl.e] === ctrl.k;
+          const joined = !groupUnavailable(S.groups[ctrl.g]) && S.groups[ctrl.g].keys?.[ctrl.e] === ctrl.k;
           const declined = !!S.declinedInvites[m.txHash];
           content = '<div class="inv-card"><div style="font-weight:600">📩 Group Invite: ' + esc(ctrl.n || 'Group') + '</div>' +
             (ctrl.d ? '<div class="small muted" style="margin-top:2px">' + esc(ctrl.d) + '</div>' : '') +
@@ -1812,7 +2170,11 @@ function render(background = false) {
       '</div>';
   } else if (S.screen === 'group') {
     const grp = S.groups[S.activeGroup];
-    const msgs = S.messages.filter(m => m.isGroup && m.peerAddr === S.activeGroup && !S.hiddenUsers[m.from]);
+    const allMsgs = S.messages.filter(m => m.isGroup && m.peerAddr === S.activeGroup && !S.hiddenUsers[m.from]);
+    const bannedMsgs = allMsgs.filter(m => isGroupBanned(grp, m.from));
+    const showBanned = !!S.revealBanned?.[S.activeGroup];
+    const msgs = showBanned ? allMsgs : allMsgs.filter(m => !isGroupBanned(grp, m.from));
+    const iAmBanned = isGroupBanned(grp, S.wallet.address);
     body = '<div class="chathead">' +
       '<button class="back" id="btn-back">' + ic('back') + '</button>' +
       '<div class="avatar">#</div>' +
@@ -1826,18 +2188,21 @@ function render(background = false) {
       '<div class="info">' + ic('lock') + '<div>' + (grp?.isPublic
         ? 'Public group on Xahau. Its key is public and anyone can read messages. Use Info to mute or hide users locally.'
         : 'Encrypted with Signal-style Sender Keys (XChaCha20-Poly1305). Senders and times are public on Xahau.') + '</div></div>' +
-      (msgs.map(m =>
-        '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '">' +
-        (!m.out ? '<div class="sender"><span>' + esc(peerName(m.from)) + '</span><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button></div>' : '') +
+      (bannedMsgs.length ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
+      ((msgs.map(m =>
+        '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' +
+        (!m.out ? '<div class="sender"><span>' + esc(peerName(m.from)) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
+          (canModerate(grp, m.from) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
         esc(m.text) +
         '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>'
-      ).join('') || '<div class="day">No messages in this group yet.</div>') +
+      ).join('') || '<div class="day">' + (bannedMsgs.length ? 'No visible messages in this group.' : 'No messages in this group yet.') + '</div>')) +
       '</div>' +
       '<div class="composer">' +
+      (iAmBanned ? '<div class="banner err" id="banned-self" style="margin:6px 0">You are banned in this group. Orbit Chat blocks you from sending messages here.</div>' : '') +
       '<div id="emoji-panel">' + emojiPanel() + '</div>' +
-      '<form class="compose" id="group-send-form"><input class="input msg-in" id="inp-msg" placeholder="Write to group…" autocomplete="off">' +
+      '<form class="compose" id="group-send-form"><input class="input msg-in" id="inp-msg" placeholder="' + (iAmBanned ? 'You are banned in this group' : 'Write to group…') + '" autocomplete="off"' + (iAmBanned ? ' disabled' : '') + '>' +
       '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
-      '<button class="btn send" type="submit" ' + (S.sending ? 'disabled' : '') + '>' + ic('send') + '</button></form>' +
+      '<button class="btn send" type="submit" ' + (S.sending || iAmBanned ? 'disabled' : '') + '>' + ic('send') + '</button></form>' +
       '<div class="cost"><span>≈ 0.00024 XAH / msg · Sender Keys</span><span>' + ic('lock') + ' Signed on device</span></div>' +
       '</div>';
   }
@@ -1855,7 +2220,7 @@ function render(background = false) {
       wirePeerLinks(current);
       if (follow) current.scrollTop = current.scrollHeight;
     }
-    for (const selector of ['#reg-form button[type=submit]', '#nick-form button[type=submit]', '.send']) {
+    for (const selector of ['#reg-form button[type=submit]', '#nick-form button[type=submit]', '.send', '#group-send-form #inp-msg']) {
       const current = root.querySelector(selector), next = template.content.querySelector(selector);
       if (current && next) {
         current.disabled = next.disabled;
@@ -1984,7 +2349,7 @@ function wireEvents() {
       const addr = el.getAttribute('data-join-cat');
       const item = S.catalog.find(x => x.addr === addr);
       if (!item) return;
-      applyJoinedGroup({ addr: item.addr, name: item.name, desc: item.desc, secretB64: item.secretB64, epoch: 1, isPublic: true });
+      if (!await joinGroup({ addr: item.addr, name: item.name, desc: item.desc, secretB64: item.secretB64, epoch: 1, isPublic: true })) return;
       await saveGroups();
       S.modal = null;
       S.activeGroup = item.addr;
@@ -1997,7 +2362,7 @@ function wireEvents() {
     const raw = document.getElementById('jg-link')?.value || '';
     const parsed = parseInviteLink(raw);
     if (!parsed) { setStatus('Invalid invite link.', true); return; }
-    applyJoinedGroup(parsed);
+    if (!await joinGroup(parsed)) return;
     await saveGroups();
     S.modal = null;
     S.activeGroup = parsed.addr;
@@ -2060,6 +2425,17 @@ function wireEvents() {
       render();
     });
   }
+  on('btn-group-action-confirm', 'click', confirmGroupAction);
+  on('btn-group-action-cancel', 'click', () => { if (!S.groupBusy) { S.modal = 'group-info'; render(); } });
+  on('btn-menu-hide-user', 'click', async () => {
+    const u = S.groupAction?.user;
+    if (!u) return;
+    S.hiddenUsers[u] = true;
+    await saveHiddenUsers();
+    S.modal = null;
+    setStatus('Hid messages from ' + peerName(u) + ' on this device.');
+    render();
+  });
   on('btn-leave-group', 'click', async () => {
     const grp = S.groups[S.activeGroup];
     if (!grp || grp.isDefault) return;
@@ -2085,34 +2461,14 @@ function wireEvents() {
       render();
     });
   }
-  for (const el of document.querySelectorAll('[data-accept-inv]')) {
-    el.addEventListener('click', async () => {
-      const h = el.getAttribute('data-accept-inv');
-      const m = S.messages.find(x => x.txHash === h);
-      const ctrl = m && parseGroupControl(m.text);
-      if (!ctrl) return;
-      applyJoinedGroup({ addr: ctrl.g, name: ctrl.n, desc: ctrl.d, secretB64: ctrl.k, epoch: ctrl.e, isPublic: !!ctrl.p, admin: ctrl.a || m.from });
-      await saveGroups();
-      S.activeGroup = ctrl.g;
-      S.screen = 'group';
-      setStatus('Joined group ' + (ctrl.n || shortAddr(ctrl.g)) + ' ✓');
-      syncAll();
-    });
-  }
-  for (const el of document.querySelectorAll('[data-decline-inv]')) {
-    el.addEventListener('click', async () => {
-      const h = el.getAttribute('data-decline-inv');
-      S.declinedInvites[h] = true;
-      await S.store.put('meta', { key: 'declined-invites', items: S.declinedInvites }).catch(console.warn);
-      render();
-    });
-  }
   on('group-send-form', 'submit', async e => {
     e.preventDefault();
     const inp = document.getElementById('inp-msg');
     const txt = inp?.value || '';
     const grp = S.groups[S.activeGroup];
     if (!txt.trim() || !grp || S.sending) return;
+    if (groupUnavailable(grp)) { setStatus('This group is deleted or unavailable.', true); return; }
+    if (isGroupBanned(grp, S.wallet.address)) { setStatus('You are banned in this group. Orbit Chat blocks you from sending messages here.', true); return; }
     clearDraft('inp-msg');
     S.sending = true;
     setStatus('Encrypting & sealing group message…');

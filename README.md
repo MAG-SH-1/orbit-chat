@@ -26,7 +26,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 18 chunks (`pwac1`–`pwac18`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 20 chunks (`pwac1`–`pwac20`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -121,6 +121,20 @@ Four ways to join:
 
 Every user automatically joins the built-in public general chat **Orbit Chat** (`r4djMiKF9v5at26HcMhsPfawheRTEmdYcz`). Its public description is in `hook/default-group.json`; the key in that file is intentionally public and is not a wallet key.
 
+### Group bans and deletion
+
+Group admins can ban or unban a user from a message's menu (or by long-pressing the message) and from Group Info. A ban publishes a signed `BAN` or `UNBAN` entry to the group account. Clients verify that a current admin signed it. Banned users' past and future messages are hidden for everyone, with an option to reveal them locally. The banned user sees a notice and cannot send through Orbit Chat. In a private group, banning also removes the user and rotates the key in the same transaction.
+
+An admin can delete a group for everyone by publishing a signed `GST` with `closed: true`. Clients remove the group from lists and the public catalog and block sending. Any member can delete a group only for themselves with an encrypted `DEL` marker, which persists across devices; for a private group this also means leaving. A new admin invitation or rejoining restores it. Rejoining by link or catalog after a personal deletion publishes an encrypted restore marker.
+
+None of these actions removes transactions from the ledger. A modified client can still read or post messages. Closing a group leaves its account reserve frozen.
+
+The general **Orbit Chat** admin is the Alice test wallet, `rJyRugfFfuMafspUqCy7uY3zPoYYr9SWWU`.
+
+### Hiding groups
+
+Groups, including the general **Orbit Chat**, have the same Hide/Unhide controls as direct chats. Hidden groups appear together with hidden chats in the collapsible **Hidden chats** list, newest first. A group is automatically hidden after five days without a group message, measured from the ledger time of its last message (or from creation, rejoining, or a manual unhide if later). A new group message brings the group back. Muted groups also return, but without an unread badge. Hiding is stored locally on the device and costs nothing. These messages remain on the ledger.
+
 Mute a group or hide a user's messages locally. This only changes what the app shows on that device; the messages remain on the ledger.
 
 Unread badges appear next to each chat and group, and the Chats tab shows the total, excluding muted groups. Read markers are stored locally and cost nothing. On the first login on a device, existing messages are marked as read.
@@ -146,6 +160,9 @@ Approximate testnet figures. The wallet queries the fee before signing, and fees
 | Short group message (measured) | 0.000169 XAH (169 drops) |
 | Publish a group to the public catalog (measured) | 0.003638 XAH |
 | Delete chat marker (earlier measurement) | About 0.0031 XAH |
+| Ban / unban in a public group (measured) | 0.000198 XAH / 0.000200 XAH |
+| Ban in a private group | One group-state transaction plus delivery of the new key to remaining members |
+| Delete group for everyone or for yourself | Current fee estimate shown in the confirmation dialog |
 | Read messages, mark as read, mute, hide/unhide chats, export/import | Free |
 | Publish one app chunk or the loader | About 0.0049 XAH per changed account |
 | Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |
