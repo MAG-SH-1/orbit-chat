@@ -1,21 +1,19 @@
-import { fileURLToPath as _orbitFileURL } from 'node:url';
-const _orbitPath = p => _orbitFileURL(new URL(p, import.meta.url));
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import * as T from '../scripts/testnet.mjs';
-import { checkAppLoader } from '../scripts/validate.mjs';
-import { gzipAsync } from '@gfx/zopfli/dist/index.js';
+import * as T from '/workspace/sector-raid-testnet/lib.mjs';
+import { checkAppLoader } from '/workspace/sector-raid-mainnet/client/validate.mjs';
+import { gzipAsync } from '/workspace/demo-fix/node_modules/@gfx/zopfli/dist/index.js';
 
-const req = createRequire(_orbitPath('../package.json'));
+const req = createRequire('/workspace/sector-raid-testnet/');
 const xrpl = req('xrpl');
 const codec = req('ripple-binary-codec');
 const kp = req('ripple-keypairs');
 
-const WF = _orbitPath('../testnet-wallets.json');
-const D = _orbitPath('./');
+const WF = '/workspace/lex125-msg/mvp/testnet-wallets.json';
+const D = '/workspace/lex125-msg/mvp/pwa/';
 const hex = x => Buffer.from(x).toString('hex').toUpperCase();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -55,7 +53,7 @@ const tail = '</html>';
 const per = 4096 - Buffer.byteLength(head + tail);
 const wallets = JSON.parse(fs.readFileSync(WF, 'utf8'));
 assert.equal(wallets.app.address, 'rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo');
-const previous = JSON.parse(fs.readFileSync(_orbitPath('./chunks.json'),'utf8'));
+const previous = JSON.parse(fs.readFileSync('/workspace/lex125-msg/mvp/before-feed-removal/manifest.json','utf8'));
 // Use existing chunks first; every later chunk account is recorded in the wallet file.
 let chunkLimit = 0;
 while (wallets['pwac' + (chunkLimit + 1)]) chunkLimit++;
@@ -73,7 +71,7 @@ const NP = parts.length;
 let loader = `<html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#060a18;color:#ddd;text-align:center}</style><p id="s">Loading…</p><script>(async()=>{let A="${chunkAddrs.map(x=>x.slice(1)).join(' ')}".split(" "),S=document.getElementById("s"),D=new TextDecoder,N=0,P=[],G=h=>D.decode(Uint8Array.from(h.match(/../g),x=>parseInt(x,16))).slice(6,-7),U=()=>S.textContent="Loading "+N+"/${NP}…";U();let K=0;await Promise.all([0,1,2].map(async()=>{while(K<A.length){let i=K++;for(let n=0;;n++){try{let j=await(await fetch("https://xahau-test.net",{method:"POST",body:JSON.stringify({method:"ledger_entry",params:[{app_loader:"r"+A[i],ledger_index:"validated"}]}),signal:AbortSignal.timeout(8000)})).json();P[i]=G(j.result.node.AppLoader);N++;U();break}catch(e){if(n>=3)throw e;await new Promise(r=>setTimeout(r,500*(n+1)))}}}}));let B=String.fromCharCode(9,10,12,13,...Array.from({length:95},(_,i)=>i+32));let E=P.join("")+${JSON.stringify(overflow).replace(/</g, '\u003c')},b=new Uint8Array(${gz.length}),Y=0;for(let i=0;i<E.length;i+=35){let q=E.slice(i,i+35),r=0n,k=Math.min(29,b.length-Y);for(let e of q)r=r*99n+BigInt(B.indexOf(e));for(let j=k-1;j>=0;j--)b[Y++]=Number((r>>BigInt(j*8))&255n)};let d=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256",b))));if(d!="${Buffer.from(sha,'hex').toString('base64')}")throw"hash mismatch";let t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(t);document.close()})().catch(e=>{let s=document.getElementById("s");if(s)s.textContent="Error: "+e})</script></html>`;
 
 const loaderScript = loader.match(/<script>([\s\S]*)<\/script>/)[1];
-const { minify: minifyLoader } = await import('terser');
+const { minify: minifyLoader } = await import('/workspace/lex117/node_modules/terser/dist/bundle.min.js');
 const minLoader = await minifyLoader(loaderScript, { compress: { passes: 2 }, mangle: true });
 loader = loader.replace(loaderScript, () => minLoader.code);
 assert.equal(checkAppLoader(loader), 'ok', 'loader checkAppLoader failed');

@@ -10,10 +10,20 @@ import {
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   deriveIdentityKeys, initSenderSession, initReceiverSession,
-  ratchetEncrypt, ratchetDecrypt, serializeState, deserializeState
+  ratchetEncrypt, ratchetDecrypt, serializeState, deserializeState,
+  establishPairKem, recoverPairKem, derivePairKey, pairEncrypt, pairDecrypt
 } from './crypto.js';
 import { openStore } from './store.js';
-import { sealArchive, openArchive, sealDeletion, openDeletion, createBackup, readBackup } from './archive.js';
+import {
+  sealArchive, openArchive, sealPairKem, openPairKem,
+  sealDeletion, openDeletion, createBackup, readBackup
+} from './archive.js';
+import {
+  DEFAULT_GROUP, ensureDefaultGroup, recoverCreatedGroupsFromOwn,
+  createGroup, postGroupState, sendGroupMessage, sendJoinRequest,
+  syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
+} from './groups.js';
+import { qrSvg } from './qr.js';
 
 const SEED_KEY = 'orbit_chat_seed_v1';
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -61,9 +71,22 @@ const S = {
   modal: null, // null | 'key' | 'newchat'
   pollTimer: null,
   polling: false,
-  keepHistory: false,
+  enhancedSecurity: false,
   historyCache: null,
   importing: false,
+  groups: {},
+  activeGroup: null,
+  hiddenUsers: {},
+  readMarkers: {},
+  readInitialized: false,
+  declinedInvites: {},
+  catalog: [],
+  catalogLoading: false,
+  catalogError: '',
+  joinTab: 'catalog',
+  creatingGroup: false,
+  groupBusy: false,
+  pendingInviteLink: null,
 };
 
 function setStatus(m, err = false) {
@@ -91,9 +114,22 @@ async function initWallet(w) {
     key: 'history-v1:' + APP_ACCOUNT, own: -1, app: -1, position: [0, 0], entries: []
   };
   S.historySetting = await S.store.get('meta', 'settings');
-  S.keepHistory = S.historySetting?.keepHistory === true;
+  S.enhancedSecurity = S.historySetting?.enhancedSecurity === true;
   S.lastSent = null;
   S.historyDiscovered = false;
+  const savedGroups = await S.store.get('meta', 'groups-v1:' + APP_ACCOUNT);
+  S.groups = savedGroups?.items ? structuredClone(savedGroups.items) : {};
+  ensureDefaultGroup(S.groups);
+  S.hiddenUsers = { ...((await S.store.get('meta', 'hidden-users'))?.peers || {}) };
+  S.declinedInvites = { ...((await S.store.get('meta', 'declined-invites'))?.items || {}) };
+  const rm = await S.store.get('meta', 'read-markers');
+  S.readMarkers = { ...(rm?.markers || {}) };
+  S.readInitialized = !!rm;
+  if (S.pendingInviteLink) {
+    applyJoinedGroup(S.pendingInviteLink);
+    S.pendingInviteLink = null;
+    await saveGroups();
+  }
   const hiddenSettings = await S.store.get('meta', 'hidden-chats');
   S.hiddenChats = { ...(hiddenSettings?.peers || {}) };
   S.unhiddenChats = { ...(hiddenSettings?.unhidden || {}) };
@@ -275,6 +311,54 @@ function wirePeerLinks(scope) {
       S.screen = 'chat';
       S.statusMsg = '';
       S.errorMsg = '';
+      markRead(addr);
+      render();
+    };
+  }
+  for (const el of scope.querySelectorAll('[data-open-group]')) {
+    el.onclick = () => {
+      const addr = el.getAttribute('data-open-group');
+      S.activeGroup = addr;
+      S.screen = 'group';
+      S.statusMsg = '';
+      S.errorMsg = '';
+      markRead(addr);
+      render();
+    };
+  }
+  for (const el of scope.querySelectorAll('[data-accept-inv]')) {
+    el.onclick = async () => {
+      const h = el.getAttribute('data-accept-inv');
+      const m = S.messages.find(x => x.txHash === h);
+      const ctrl = m && parseGroupControl(m.text);
+      if (!ctrl || ctrl._oc !== 'ginv') return;
+      const grp = joinGroupFromParams({ addr: ctrl.g, secretB64: ctrl.k, epoch: ctrl.e || 1, name: ctrl.n, desc: ctrl.d, isPublic: !!ctrl.p });
+      S.groups[grp.addr] = { ...(S.groups[grp.addr] || {}), ...grp, keys: { ...(S.groups[grp.addr]?.keys || {}), ...grp.keys }, left: false };
+      await saveGroups();
+      S.activeGroup = grp.addr;
+      S.screen = 'group';
+      markRead(grp.addr);
+      render();
+      syncNow();
+    };
+  }
+  for (const el of scope.querySelectorAll('[data-decline-inv]')) {
+    el.onclick = async () => {
+      const h = el.getAttribute('data-decline-inv');
+      if (!h) return;
+      S.declinedInvites[h] = true;
+      await saveGroups();
+      render();
+    };
+  }
+  for (const el of scope.querySelectorAll('[data-hide-user]')) {
+    el.onclick = async () => {
+      const u = el.getAttribute('data-hide-user');
+      const grp = S.groups[S.activeGroup];
+      if (!u || !grp) return;
+      grp.hiddenUsers = [...new Set([...(grp.hiddenUsers || []), u])];
+      await saveGroups();
+      setStatus('User hidden locally. Messages stay on the ledger.');
       render();
     };
   }
@@ -291,6 +375,7 @@ function parseMemo(tx) {
     if (m.MemoType && m.MemoType !== '4F4331') continue; // OC1
     try {
       const obj = JSON.parse(fromUtf8(fromHex(m.MemoData)));
+      if (obj && obj.v === 2 && obj.ct && obj.iv) return obj;
       if (obj && obj.v === 1 && obj.ct && obj.dh && obj.iv) return obj;
     } catch {}
   }
@@ -327,7 +412,7 @@ function ownMessage(entry) {
     if (tx.Account === tx.Destination || (tx.HookParameters || []).length !== 1 ||
         (tx.Blob && tx.Blob.length !== 2176) ||
         !memos.some(m => m.Memo?.MemoType === '4F4331' && m.Memo?.MemoData) ||
-        memos.reduce((n, m) => n + (m.Memo?.MemoData?.length || 0) / 2, 0) > 980 ||
+        memos.reduce((n, m) => n + (m.Memo?.MemoData?.length || 0) / 2, 0) > 1400 ||
         !parseMemo(tx)) return null;
   }
   if (tx.Account !== S.wallet.address && toAddr !== S.wallet.address) return null;
@@ -361,7 +446,49 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
     hs: env?.hs || 0, n: env?.n || 0, dhShort: env?.dh?.slice(0, 8) || '',
   };
 
-  if (outgoing) {
+  if (env?.v === 2) {
+    // Default Saved history mode: static pair key (X25519 + one-time ML-KEM-768).
+    let pairKey = sessRow.pairKey ? fromB64(sessRow.pairKey) : null;
+    if (env.hs === 1 && e.Blob) {
+      if (!senderLookups.has(peerAddr)) senderLookups.set(peerAddr, await fetchPeerKeys(peerAddr));
+      let peerKeys = senderLookups.get(peerAddr);
+      const at = [e.ledger, e.index];
+      if (peerKeys && beforePos([peerKeys.ledger, peerKeys.index], at) > 0)
+        peerKeys = await latestRegistration(peerAddr, at);
+      if (S.wallet !== w) return;
+      try {
+        if (!peerKeys) throw new Error('Peer registration not found');
+        let kemSs = null;
+        if (outgoing) {
+          const ock = (e.Memos || []).find(m => m.Memo?.MemoType === '4F434B')?.Memo?.MemoData;
+          if (ock) kemSs = openPairKem(w, peerAddr, fromHex(ock));
+        } else {
+          kemSs = recoverPairKem(S.id, fromHex(e.Blob));
+        }
+        if (kemSs) {
+          pairKey = derivePairKey(S.id, peerKeys.xPub, kemSs, w.address, peerAddr);
+          sessRow = {
+            ...sessRow,
+            pairKey: toB64(pairKey),
+            pairPeerKeyId: fingerprint(peerKeys),
+            pairMyKeyId: fingerprint(S.id),
+            lastTime: Math.max(sessRow.lastTime || 0, e.date),
+          };
+          S.sessions[peerAddr] = sessRow;
+          await S.store.put('sessions', sessRow);
+        }
+      } catch (err) { console.warn('Pair KEM recovery failed for', e.h, err); }
+    }
+    if (pairKey) {
+      try {
+        const { text, mkFp } = pairDecrypt(pairKey, e.from, e.to, env);
+        msg.text = text;
+        msg.mkFp = mkFp;
+        msg.mode = 'saved';
+        delete msg.unavailable;
+      } catch (err) { console.warn('Pair decrypt failed for', e.h, err); }
+    }
+  } else if (outgoing) {
     const archived = (e.Memos || []).find(m => m.Memo?.MemoType === '4F4341')?.Memo?.MemoData;
     if (archived) {
       try {
@@ -391,7 +518,6 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
       const { text, mkFp } = ratchetDecrypt(st, env);
       const nextRow = {
         ...sessRow,
-        // Historical state may belong to a ratchet that another device has since moved past.
         recovered: historical || ((env.hs === 1 && e.Blob) ? false : !!sessRow.recovered),
         peerKeyId: peerKeys ? fingerprint(peerKeys) : (sessRow.peerKeyId || ''),
         myKeyId: peerKeys ? fingerprint(S.id) : (sessRow.myKeyId || ''),
@@ -409,14 +535,29 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
     }
   }
   if (S.wallet !== w) return;
-  // A message sent by another device, or one this device could not decrypt,
-  // means the local ratchet should not be reused for the next outgoing message.
-  const current = S.sessions[peerAddr];
-  if (current?.state && !current.recovered && (outgoing ? !S.sending : !!msg.unavailable)) {
-    S.sessions[peerAddr] = { ...current, recovered: true };
-    await S.store.put('sessions', S.sessions[peerAddr]);
+  if (env?.v !== 2) {
+    const current = S.sessions[peerAddr];
+    if (current?.state && !current.recovered && (outgoing ? !S.sending : !!msg.unavailable)) {
+      S.sessions[peerAddr] = { ...current, recovered: true };
+      await S.store.put('sessions', S.sessions[peerAddr]);
+    }
   }
   await saveMessage(msg);
+  // Apply automatic group key rotations (gkey) from a known group admin.
+  if (!msg.unavailable && !outgoing) {
+    const ctrl = parseGroupControl(msg.text);
+    if (ctrl && ctrl._oc === 'gkey' && S.groups[ctrl.g]) {
+      const grp = S.groups[ctrl.g];
+      if (!grp.admins?.length || grp.admins.includes(e.from)) {
+        if (grp.keys[ctrl.e] !== ctrl.k) {
+          grp.keys[ctrl.e] = ctrl.k;
+          if (ctrl.e > (grp.epoch || 0)) grp.epoch = ctrl.e;
+          delete grp.removedEpoch;
+          await saveGroups();
+        }
+      }
+    }
+  }
 }
 
 async function readUserHistory() {
@@ -443,10 +584,12 @@ async function readUserHistory() {
       if (data) deletes.set(h, { h, peer: openDeletion(w, fromHex(data)), pos: position(entry) });
     } catch (err) { console.warn('Could not read deletion marker', h); }
   }
+  const recoveredGroups = recoverCreatedGroupsFromOwn(w, own, S.groups);
   const last = (list, old) => list.reduce((n, e) => e.validated === false ? n : Math.max(n, position(e)[0]), old);
   return {
     cache,
     deletes: [...deletes.values()],
+    recoveredGroups,
     own: last(own, cache.own),
     app: cache.app,
     entries: [...merged.values()].sort((a, b) => beforePos([a.ledger, a.index], [b.ledger, b.index])),
@@ -457,10 +600,9 @@ function latestSentHistory() {
   let latest = S.lastSent || null;
   for (const e of S.historyCache?.entries || []) {
     if (e.from === S.wallet?.address && (!latest || beforePos([e.ledger, e.index], latest.pos) > 0)) {
-      latest = {
-        pos: [e.ledger, e.index],
-        archived: (e.Memos || []).some(m => m.Memo?.MemoType === '4F4341'),
-      };
+      const env = parseMemo(e);
+      const saved = env?.v === 2 || (e.Memos || []).some(m => m.Memo?.MemoType === '4F4341');
+      latest = { pos: [e.ledger, e.index], enhanced: !saved };
     }
   }
   return latest;
@@ -471,15 +613,17 @@ function restoreHistorySetting() {
   const local = S.historySetting;
   const pos = latest?.pos || [0, 0];
   if (local?.pending) {
-    S.historySetting = { key: 'settings', keepHistory: local.keepHistory, after: pos };
+    S.historySetting = { key: 'settings', enhancedSecurity: local.enhancedSecurity === true, after: pos };
     S.store.put('meta', S.historySetting).catch(console.warn);
   } else if (latest) {
-    S.keepHistory = local?.after && beforePos(pos, local.after) <= 0
-      ? local.keepHistory === true : latest.archived;
+    S.enhancedSecurity = local?.after && beforePos(pos, local.after) <= 0
+      ? local.enhancedSecurity === true : latest.enhanced;
+  } else if (!local) {
+    S.enhancedSecurity = false;
   }
   S.historyDiscovered = true;
-  const el = document.getElementById('keep-history');
-  if (el) el.checked = S.keepHistory;
+  const el = document.getElementById('enhanced-security');
+  if (el) el.checked = S.enhancedSecurity;
 }
 
 async function saveHistory(cache, data) {
@@ -501,6 +645,89 @@ async function saveHistory(cache, data) {
 
 function saveHidden() {
   return S.store.put('meta', { key: 'hidden-chats', peers: { ...S.hiddenChats }, unhidden: { ...S.unhiddenChats }, marks: { ...S.hideMarks } });
+}
+function saveGroups() {
+  return S.store.put('meta', { key: 'groups-v1:' + APP_ACCOUNT, items: S.groups });
+}
+function saveHiddenUsers() {
+  return S.store.put('meta', { key: 'hidden-users', peers: { ...S.hiddenUsers } });
+}
+function saveReadMarkers() {
+  return S.store.put('meta', { key: 'read-markers', markers: { ...S.readMarkers } });
+}
+function latestMsgPos(addr) {
+  let pos = [0, 0];
+  for (const m of S.messages) {
+    if (m.peerAddr === addr) {
+      const at = [m.ledger || 0, m.index || 0];
+      if (beforePos(at, pos) > 0) pos = at;
+    }
+  }
+  return pos;
+}
+function markRead(addr) {
+  if (!addr || !S.wallet) return;
+  const pos = latestMsgPos(addr);
+  const cur = S.readMarkers[addr];
+  if (!cur || beforePos(pos, cur) > 0) {
+    S.readMarkers[addr] = pos;
+    saveReadMarkers().catch(console.warn);
+  }
+}
+function unreadCount(addr) {
+  if (!S.readInitialized) return 0;
+  const grp = S.groups[addr];
+  if (grp?.muted) return 0;
+  const mark = S.readMarkers[addr] || [0, 0];
+  let n = 0;
+  for (const m of S.messages) {
+    if (m.peerAddr !== addr || m.out) continue;
+    if (m.isGroup && S.hiddenUsers[m.from]) continue;
+    if (beforePos([m.ledger || 0, m.index || 0], mark) > 0) n++;
+  }
+  return n;
+}
+function totalUnread() {
+  if (!S.readInitialized) return 0;
+  let total = 0;
+  const activity = chatActivity();
+  for (const addr of Object.keys(S.sessions)) {
+    if (!chatDeleted(addr, activity)) total += unreadCount(addr);
+  }
+  for (const grp of Object.values(S.groups)) {
+    if (!grp.left && !grp.muted) total += unreadCount(grp.addr);
+  }
+  return total;
+}
+function applyJoinedGroup(info) {
+  const existing = S.groups[info.addr];
+  if (existing) {
+    existing.left = false;
+    existing.hidden = false;
+    if (info.name && (!existing.name || existing.name === 'Group')) existing.name = info.name;
+    if (info.desc && !existing.desc) existing.desc = info.desc;
+    existing.keys[info.epoch || 1] = info.secretB64;
+    if ((info.epoch || 1) > (existing.epoch || 0)) existing.epoch = info.epoch || 1;
+    delete existing.removedEpoch;
+    existing.lastLedger = -1;
+  } else {
+    S.groups[info.addr] = {
+      addr: info.addr,
+      name: info.name || 'Group',
+      desc: info.desc || '',
+      isPublic: !!info.isPublic,
+      epoch: info.epoch || 1,
+      keys: { [info.epoch || 1]: info.secretB64 },
+      admins: info.admin ? [info.admin] : [],
+      members: [],
+      muted: false,
+      hidden: false,
+      left: false,
+      lastLedger: -1,
+      requests: [],
+      dismissedReq: [],
+    };
+  }
 }
 function deletionMap(deletes) {
   const map = {};
@@ -600,8 +827,35 @@ async function syncAll() {
       if (!cached.has(e.h) || !S.seenTx.has(e.h)) await processMessage(e, senderLookups, false, historical);
     }
     if (S.wallet !== w) return;
+    if (data.recoveredGroups) await saveGroups();
     await saveHistory(data.cache, data);
-    if (S.messages.length !== count || data.entries.length) sortMessages();
+
+    // Sync active groups via each group account's own account_tx (scalable).
+    const unavail = new Set(S.messages.filter(m => m.isGroup && m.unavailable).map(m => m.txHash));
+    let groupsChanged = false;
+    for (const grp of Object.values(S.groups)) {
+      if (S.wallet !== w) return;
+      if (grp.left) continue;
+      try {
+        const res = await syncGroup(w, S.id, grp, S.seenTx, saveMessage, unavail);
+        if (res.stateChanged) groupsChanged = true;
+      } catch (err) { console.warn('Group sync error', grp.addr, err); }
+    }
+    if (S.wallet !== w) return;
+    if (groupsChanged) await saveGroups();
+
+    if (S.messages.length !== count || data.entries.length || groupsChanged) sortMessages();
+
+    // First login on a device with no stored read markers: mark all existing messages as read (no 999 badge).
+    if (!S.readInitialized) {
+      const addrs = new Set([...Object.keys(S.sessions), ...Object.keys(S.groups), ...S.messages.map(m => m.peerAddr)]);
+      for (const a of addrs) S.readMarkers[a] = latestMsgPos(a);
+      S.readInitialized = true;
+      await saveReadMarkers().catch(console.warn);
+    } else {
+      if (S.screen === 'chat' && S.activePeer) markRead(S.activePeer);
+      if (S.screen === 'group' && S.activeGroup) markRead(S.activeGroup);
+    }
 
     render(true);
     loadContactNames();
@@ -612,44 +866,87 @@ async function syncAll() {
   }
 }
 
-async function sendMessage(peerAddr, text) {
+async function sendMessage(peerAddr, text, { internal = false } = {}) {
   const clean = text.trim();
-  if (!clean || S.sending || S.importing) return;
-  S.sending = true;
-  setStatus('Encrypting & sealing on ledger…');
+  if (!clean || (!internal && (S.sending || S.importing))) return;
+  if (!internal) {
+    S.sending = true;
+    setStatus('Encrypting & sealing on ledger…');
+  }
   try {
     if (!S.keyRegistered) throw new Error('Register your keys first.');
     if (!S.historyDiscovered) throw new Error('Your history has not loaded yet. Try sending again shortly.');
     const settingAtSend = S.historySetting;
+    const enhanced = S.enhancedSecurity;
     let sessRow = S.sessions[peerAddr];
-    let st;
     let kemCt = null;
     let isHs = false;
+    let envelope, mkFp, nextRow;
+    const memos = [];
 
     const peerKeys = await fetchPeerKeys(peerAddr);
     if (!peerKeys) throw new Error('Recipient has not registered keys in Orbit Chat yet.');
     const peerKeyId = fingerprint(peerKeys);
     const myKeyId = fingerprint(S.id);
-    const rotated = !!sessRow?.state && (
-      (sessRow.peerKeyId && sessRow.peerKeyId !== peerKeyId) ||
-      (sessRow.myKeyId && sessRow.myKeyId !== myKeyId)
-    );
-    if (!sessRow || !sessRow.state || rotated || sessRow.recovered) {
-      const init = initSenderSession(S.id, peerKeys.xPub, peerKeys.kemPub, S.wallet.address, peerAddr);
-      st = init.state;
-      kemCt = init.kemCt;
-      isHs = true;
+
+    if (!enhanced) {
+      // Default "Saved history" mode: static pair key (X25519 + one-time ML-KEM-768), encrypted once.
+      const needKem = !sessRow?.pairKey ||
+        (sessRow.pairPeerKeyId && sessRow.pairPeerKeyId !== peerKeyId) ||
+        (sessRow.pairMyKeyId && sessRow.pairMyKeyId !== myKeyId);
+      let pairKey;
+      if (needKem) {
+        const { cipherText, sharedSecret } = establishPairKem(peerKeys.kemPub);
+        kemCt = cipherText;
+        isHs = true;
+        pairKey = derivePairKey(S.id, peerKeys.xPub, sharedSecret, S.wallet.address, peerAddr);
+        memos.push({ type: utf8('OCK'), data: sealPairKem(S.wallet, peerAddr, sharedSecret) });
+      } else {
+        pairKey = fromB64(sessRow.pairKey);
+      }
+      const enc = pairEncrypt(pairKey, S.wallet.address, peerAddr, clean, isHs);
+      envelope = enc.envelope;
+      mkFp = enc.mkFp;
+      memos.unshift({ type: utf8('OC1'), data: utf8(JSON.stringify(envelope)) });
+      nextRow = {
+        ...(sessRow || { peerAddr, nickname: '', state: null, dhSteps: 0 }),
+        peerAddr,
+        pairKey: toB64(pairKey),
+        pairPeerKeyId: peerKeyId,
+        pairMyKeyId: myKeyId,
+      };
     } else {
-      st = deserializeState(sessRow.state);
+      // Opt-in "Enhanced security": Double Ratchet with forward secrecy, no archive copies.
+      let st;
+      const rotated = !!sessRow?.state && (
+        (sessRow.peerKeyId && sessRow.peerKeyId !== peerKeyId) ||
+        (sessRow.myKeyId && sessRow.myKeyId !== myKeyId)
+      );
+      if (!sessRow || !sessRow.state || rotated || sessRow.recovered) {
+        const init = initSenderSession(S.id, peerKeys.xPub, peerKeys.kemPub, S.wallet.address, peerAddr);
+        st = init.state;
+        kemCt = init.kemCt;
+        isHs = true;
+      } else {
+        st = deserializeState(sessRow.state);
+      }
+      const enc = ratchetEncrypt(st, clean, isHs);
+      envelope = enc.envelope;
+      mkFp = enc.mkFp;
+      memos.push({ type: utf8('OC1'), data: utf8(JSON.stringify(envelope)) });
+      nextRow = {
+        ...(sessRow || { peerAddr, nickname: '' }),
+        peerAddr,
+        peerKeyId,
+        myKeyId,
+        state: serializeState(st),
+        dhSteps: st.dhSteps || 0,
+        recovered: false,
+      };
     }
 
-    const { envelope, mkFp } = ratchetEncrypt(st, clean, isHs);
-    const memoBytes = utf8(JSON.stringify(envelope));
-    const memos = [{ type: utf8('OC1'), data: memoBytes }];
-    const archived = S.keepHistory;
-    if (archived) memos.push({ type: utf8('OCA'), data: sealArchive(S.wallet, peerAddr, clean) });
     const memoSize = memos.reduce((n, m) => n + m.data.length, 0);
-    if (memoSize > 980) throw new Error('Message too long (' + memoSize + ' of 980 B)' + (archived ? '. Archived messages have less room; shorten the message or turn off Keep history in ledger.' : '.'));
+    if (memoSize > 1400) throw new Error('Message too long (' + memoSize + ' of 1400 B).');
 
     const res = await submitInvoke(S.wallet, {
       destination: peerAddr,
@@ -658,15 +955,7 @@ async function sendMessage(peerAddr, text) {
       blob: kemCt || undefined,
     });
 
-    const nextRow = {
-      peerAddr,
-      peerKeyId,
-      myKeyId,
-      nickname: sessRow?.nickname || '',
-      state: serializeState(st),
-      dhSteps: st.dhSteps || 0,
-      lastTime: res.date || Math.floor(Date.now() / 1000) - RIPPLE_EPOCH,
-    };
+    nextRow.lastTime = res.date || Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
     S.sessions[peerAddr] = nextRow;
     await S.store.put('sessions', nextRow);
 
@@ -679,16 +968,17 @@ async function sendMessage(peerAddr, text) {
       date: nextRow.lastTime,
       out: true,
       ledger: res.ledger,
+      index: res.index || 0,
       hs: isHs ? 1 : 0,
-      n: envelope.n,
-      dhShort: envelope.dh.slice(0, 8),
+      n: envelope.n || 0,
+      dhShort: envelope.dh ? envelope.dh.slice(0, 8) : 'pair',
       mkFp,
       fee: res.fee,
-      ...(archived ? { archived: true } : {}),
+      mode: enhanced ? 'enhanced' : 'saved',
     });
     const pos = [res.ledger, res.index || 0];
     const latest = latestSentHistory();
-    if (!latest || beforePos(pos, latest.pos) > 0) S.lastSent = { pos, archived };
+    if (!latest || beforePos(pos, latest.pos) > 0) S.lastSent = { pos, enhanced };
     if (S.historySetting !== settingAtSend && S.historySetting?.after) {
       // Preserve a change made while this message was being sent.
       S.historySetting = { ...S.historySetting, after: pos };
@@ -701,11 +991,14 @@ async function sendMessage(peerAddr, text) {
     const ai = await rpc('account_info', { account: S.wallet.address, ledger_index: 'validated' });
     if (ai.account_data) S.balanceDrops = Number(ai.account_data.Balance || 0);
   } catch (e) {
+    if (internal) throw e;
     S.failedSend = peerAddr;
     setStatus('Send failed: ' + (e.message || e), true);
   } finally {
-    S.sending = false;
-    render(true);
+    if (!internal) {
+      S.sending = false;
+      render(true);
+    }
   }
 }
 
@@ -713,7 +1006,8 @@ const nameLookups = new Set();
 async function loadContactNames() {
   const w = S.wallet;
   let changed = false;
-  for (const peer of Object.keys(S.sessions)) {
+  const peers = new Set([...Object.keys(S.sessions), ...S.messages.filter(m => m.isGroup).map(m => m.from)]);
+  for (const peer of peers) {
     if (!w || S.wallet !== w) return;
     const key = w.address + ':' + peer;
     if (directory.has(peer) || nameLookups.has(key)) continue;
@@ -907,31 +1201,64 @@ function peerInitial(addr) {
   return (n[0] || 'R').toUpperCase();
 }
 
+function previewText(m) {
+  if (!m) return 'No messages yet';
+  const ctrl = !m.isGroup && parseGroupControl(m.text);
+  if (ctrl) return ctrl._oc === 'ginv' ? '📩 Group invite: ' + (ctrl.n || 'Group') : '🔑 Group key updated (epoch ' + ctrl.e + ')';
+  if (m.isGroup) return (m.out ? 'You: ' : peerName(m.from) + ': ') + m.text;
+  return (m.out ? 'You: ' : '') + m.text;
+}
+
 function getConversationList() {
   const activity = chatActivity();
-  const peers = new Set([...Object.keys(S.sessions), ...activity.keys()]);
+  const peers = new Set([...Object.keys(S.sessions), ...activity.keys()].filter(a => !S.groups[a]));
   const list = [...peers].map(addr => {
     let last = null;
     for (const m of S.messages) {
-      if (m.peerAddr === addr && (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
+      if (!m.isGroup && m.peerAddr === addr && (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
     }
     const recent = activity.get(addr);
     const time = recent?.date || last?.date || 0;
     return {
       addr,
+      isGroup: false,
       name: peerName(addr),
-      preview: last ? (last.out ? 'You: ' : '') + last.text : 'No messages yet',
+      preview: previewText(last),
       time: time ? fmtTime(time) : '',
       sortKey: time || (S.sessions[addr]?.lastTime || 0),
       ledger: recent?.ledger || 0,
       index: recent?.index || 0,
       hidden: isChatHidden(addr, activity),
+      unread: unreadCount(addr),
     };
   });
+  for (const grp of Object.values(S.groups)) {
+    if (grp.left) continue;
+    let last = null;
+    for (const m of S.messages) {
+      if (m.isGroup && m.peerAddr === grp.addr && !S.hiddenUsers[m.from] &&
+          (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
+    }
+    const time = last?.date || 0;
+    list.push({
+      addr: grp.addr,
+      isGroup: true,
+      isPublic: !!grp.isPublic,
+      muted: !!grp.muted,
+      name: grp.name || shortAddr(grp.addr),
+      preview: last ? previewText(last) : (grp.desc || (grp.isPublic ? 'Public group' : 'Private group')),
+      time: time ? fmtTime(time) : '',
+      sortKey: time || (grp.isDefault ? 1 : 0),
+      ledger: last?.ledger || 0,
+      index: last?.index || 0,
+      hidden: !!grp.hidden,
+      unread: unreadCount(grp.addr),
+    });
+  }
   const q = S.search.trim().toLowerCase();
   return list
-    .filter(c => !chatDeleted(c.addr, activity))
-    .filter(c => !q || c.name.toLowerCase().includes(q) || c.addr.toLowerCase().includes(q) || publicName(c.addr, '').toLowerCase().includes(q))
+    .filter(c => c.isGroup || !chatDeleted(c.addr, activity))
+    .filter(c => !q || c.name.toLowerCase().includes(q) || c.addr.toLowerCase().includes(q) || (!c.isGroup && publicName(c.addr, '').toLowerCase().includes(q)))
     .sort((a, b) => (b.sortKey - a.sortKey) || (b.ledger - a.ledger) || (b.index - a.index));
 }
 
@@ -939,11 +1266,15 @@ function conversationRows(convos) {
   const visible = convos.filter(c => !c.hidden);
   const hidden = convos.filter(c => c.hidden);
   const row = (c, idx) =>
-    '<div class="chat" data-open-peer="' + esc(c.addr) + '"><div class="avatar av' + ((idx % 4) + 1) + '">' + esc(peerInitial(c.addr)) + '</div>' +
-    '<div class="chatbody"><div class="line"><span class="name">' + esc(c.name) + '</span>' + ic('lock') + '<span class="time">' + esc(c.time) + '</span></div>' +
+    '<div class="chat" ' + (c.isGroup ? 'data-open-group="' : 'data-open-peer="') + esc(c.addr) + '"><div class="avatar av' + ((idx % 4) + 1) + '">' + esc(c.isGroup ? '#' : peerInitial(c.addr)) + '</div>' +
+    '<div class="chatbody"><div class="line"><span class="name">' + esc(c.name) + '</span>' +
+    (c.isGroup ? '<span class="g-tag">' + (c.isPublic ? 'Public' : 'Group') + '</span>' : ic('lock')) +
+    (c.muted ? '<span class="small muted">🔇</span>' : '') +
+    '<span class="time">' + esc(c.time) + '</span></div>' +
     '<div class="preview"><span>' + esc(c.preview) + '</span></div></div>' +
-    '<button type="button" class="hide-chat" data-hide="' + esc(c.addr) + '" aria-label="' + (c.hidden ? 'Unhide chat ' : 'Hide chat ') + esc(c.name) + '">' +
-    (c.hidden ? 'Unhide' : 'Hide') + '</button></div>';
+    (c.unread > 0 ? '<span class="badge">' + c.unread + '</span>' : '') +
+    (c.isGroup ? '' : '<button type="button" class="hide-chat" data-hide="' + esc(c.addr) + '" aria-label="' + (c.hidden ? 'Unhide chat ' : 'Hide chat ') + esc(c.name) + '">' + (c.hidden ? 'Unhide' : 'Hide') + '</button>') +
+    '</div>';
   const expanded = S.showHidden || (S.search.trim() && hidden.length);
   return (visible.length ? visible.map(row).join('') : hidden.length ? '' :
       '<div class="card center muted small">No conversations yet. Tap + New chat or search for a person.</div>') +
@@ -952,9 +1283,10 @@ function conversationRows(convos) {
 }
 
 function renderNav(active) {
+  const tot = totalUnread();
   return '<div class="nav">' +
     [['chats', 'chat', 'Chats'], ['wallet', 'wallet', 'Wallet']]
-      .map(([id, icon, label]) => '<button class="navbtn ' + (active === id ? 'active' : '') + '" data-nav="' + id + '">' + ic(icon) + '<span>' + label + '</span></button>')
+      .map(([id, icon, label]) => '<button class="navbtn ' + (active === id ? 'active' : '') + '" data-nav="' + id + '">' + ic(icon) + (id === 'chats' ? '<span data-live="nav-unread">' + (tot > 0 ? '<span class="badge" id="nav-unread">' + tot + '</span>' : '') + '</span>' : '') + '<span>' + label + '</span></button>')
       .join('') + '</div>';
 }
 
@@ -990,8 +1322,193 @@ async function deleteChat(peer) {
   }
 }
 
+async function doCreateGroup(name, desc, isPublic) {
+  if (S.creatingGroup) return;
+  S.creatingGroup = true;
+  setStatus('Creating & blackholing group account on Xahau…');
+  let locked = false;
+  try {
+    await lockHistory();
+    locked = true;
+    const { group, fees, reserveDrops } = await createGroup(S.wallet, { name, desc, isPublic, enhancedSecurity: S.enhancedSecurity });
+    S.groups[group.addr] = group;
+    S.balanceDrops -= (fees + reserveDrops);
+    await saveGroups();
+    S.modal = null;
+    S.activeGroup = group.addr;
+    S.screen = 'group';
+    setStatus('Group created & blackholed ✓');
+  } catch (err) {
+    setStatus('Create group failed: ' + (err.message || err), true);
+  } finally {
+    if (locked) unlockHistory();
+    S.creatingGroup = false;
+    render();
+  }
+}
+
+async function doInviteMember(grp, targetAddr) {
+  if (S.groupBusy) return;
+  if (!isValidAddress(targetAddr) || targetAddr === S.wallet.address) {
+    setStatus('Enter a valid member Xahau address.', true);
+    return;
+  }
+  S.groupBusy = true;
+  setStatus('Sending encrypted group invite…');
+  let locked = false;
+  try {
+    await lockHistory();
+    locked = true;
+    if (!grp.members.includes(targetAddr)) {
+      grp.members = [...grp.members, targetAddr];
+      await postGroupState(S.wallet, grp, fromB64(grp.keys[grp.epoch]), S.enhancedSecurity);
+    }
+    const payload = JSON.stringify({
+      _oc: 'ginv', g: grp.addr, n: grp.name, d: grp.desc || '',
+      e: grp.epoch, k: grp.keys[grp.epoch], p: grp.isPublic ? 1 : 0, a: S.wallet.address
+    });
+    await sendMessage(targetAddr, payload, { internal: true });
+    grp.requests = (grp.requests || []).filter(r => r.addr !== targetAddr);
+    await saveGroups();
+    setStatus('Invite sent to ' + shortAddr(targetAddr) + ' ✓');
+  } catch (err) {
+    setStatus('Invite failed: ' + (err.message || err), true);
+  } finally {
+    if (locked) unlockHistory();
+    S.groupBusy = false;
+    render();
+  }
+}
+
+async function doRemoveMember(grp, targetAddr) {
+  if (S.groupBusy) return;
+  S.groupBusy = true;
+  setStatus('Rotating group key & removing member…');
+  let locked = false;
+  try {
+    await lockHistory();
+    locked = true;
+    const newSecret = new Uint8Array(32);
+    crypto.getRandomValues(newSecret);
+    const newSecretB64 = toB64(newSecret);
+    const newEpoch = (grp.epoch || 1) + 1;
+    grp.epoch = newEpoch;
+    grp.keys[newEpoch] = newSecretB64;
+    grp.members = (grp.members || []).filter(m => m !== targetAddr);
+    await postGroupState(S.wallet, grp, newSecret, S.enhancedSecurity);
+    const payload = JSON.stringify({
+      _oc: 'gkey', g: grp.addr, n: grp.name, d: grp.desc || '',
+      e: newEpoch, k: newSecretB64, p: grp.isPublic ? 1 : 0, a: S.wallet.address
+    });
+    for (const m of grp.members) {
+      if (m !== S.wallet.address) {
+        try { await sendMessage(m, payload, { internal: true }); }
+        catch (err) { console.warn('Could not redistribute key to', m, err); }
+      }
+    }
+    await saveGroups();
+    setStatus('Member removed & key rotated to epoch ' + newEpoch + ' ✓');
+  } catch (err) {
+    setStatus('Remove failed: ' + (err.message || err), true);
+  } finally {
+    if (locked) unlockHistory();
+    S.groupBusy = false;
+    render();
+  }
+}
+
+async function doOpenCatalog(force = false) {
+  S.catalogLoading = true;
+  S.catalogError = '';
+  render();
+  try {
+    S.catalog = await loadCatalog(S.store, force);
+  } catch (err) {
+    S.catalogError = err.message || String(err);
+  } finally {
+    S.catalogLoading = false;
+    render();
+  }
+}
+
 function renderModal() {
   if (!S.modal) return '';
+  if (S.modal === 'create-group') {
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>Create Group</h3>' +
+      '<p class="small muted" style="margin:8px 0">Each group is its own Xahau account, permanently blackholed right after creation so nobody controls it.</p>' +
+      '<input class="input" id="cg-name" maxlength="32" placeholder="Group name (max 32 chars)" autocomplete="off">' +
+      '<input class="input" id="cg-desc" maxlength="80" placeholder="Short description (optional)" style="margin-top:8px" autocomplete="off">' +
+      '<label class="toggle" style="margin:12px 0 4px"><span>Public group (in catalog)</span><input type="checkbox" id="cg-public"></label>' +
+      '<p class="small warn-text" style="margin-bottom:8px">Public groups publish their encryption key in the catalog: anyone can read and join. Private groups are encrypted and invite/link only.</p>' +
+      '<p class="small muted" style="margin-bottom:10px">Cost: ~1.0002 XAH permanently locked as the group account reserve + small transaction fees (~0.001–0.004 XAH).</p>' +
+      '<div style="display:flex;gap:8px"><button type="button" class="btn secondary" data-close-modal="1">Cancel</button>' +
+      '<button type="button" class="btn" id="btn-do-create-group" ' + (S.creatingGroup ? 'disabled' : '') + '>' + (S.creatingGroup ? 'Creating…' : 'Create group') + '</button></div></div></div>';
+  }
+  if (S.modal === 'join-group') {
+    const tab = S.joinTab || 'catalog';
+    let inner = '';
+    if (tab === 'catalog') {
+      inner = '<p class="small warn-text" style="margin-bottom:8px">Public groups are readable by anyone. Their encryption key is public.</p>' +
+        (S.catalogLoading ? '<div class="center small muted" style="padding:14px"><span class="loading"><i class="spinner"></i>Loading public groups…</span></div>' :
+         S.catalogError ? '<div class="banner err">' + esc(S.catalogError) + '</div>' :
+         (S.catalog.map(g => {
+           const joined = S.groups[g.addr] && !S.groups[g.addr].left;
+           return '<div class="card" style="margin-bottom:8px"><div class="line"><span class="name">' + esc(g.name) + '</span><span class="g-tag">Public</span></div>' +
+             '<div class="small muted" style="margin:4px 0">' + esc(g.desc || shortAddr(g.addr)) + '</div>' +
+             '<button type="button" class="btn ' + (joined ? 'secondary' : '') + '" style="min-height:34px;padding:6px;font-size:12px" data-join-cat="' + esc(g.addr) + '">' + (joined ? 'Open group' : 'Join public group') + '</button></div>';
+         }).join('') || '<p class="small muted center">No public groups found.</p>')) +
+        '<button type="button" class="btn secondary" id="btn-refresh-cat" style="min-height:36px;font-size:12px;margin-top:4px">Refresh catalog</button>';
+    } else if (tab === 'link') {
+      inner = '<p class="small muted" style="margin-bottom:8px">Paste an Orbit Chat group invite link (contains the group address and key in its # fragment).</p>' +
+        '<input class="input" id="jg-link" placeholder="https://…#g=r…&k=…" autocomplete="off">' +
+        '<button type="button" class="btn" id="btn-do-join-link" style="margin-top:10px">Join group</button>';
+    } else {
+      inner = '<p class="small muted" style="margin-bottom:8px">Send a join request (OP=JOIN) to a private group account. The admin can approve you with an encrypted invite.</p>' +
+        '<input class="input" id="jr-addr" placeholder="Group Xahau address (r…)" autocomplete="off">' +
+        '<input class="input" id="jr-admin" placeholder="Admin address (optional, to encrypt your note)" style="margin-top:8px" autocomplete="off">' +
+        '<input class="input" id="jr-note" maxlength="120" placeholder="Optional note to admin" style="margin-top:8px" autocomplete="off">' +
+        '<button type="button" class="btn" id="btn-do-join-req" style="margin-top:10px">Send join request (~0.00024 XAH)</button>';
+    }
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>Groups &amp; Join</h3>' +
+      '<div class="tabs">' +
+      [['catalog', 'Public catalog'], ['link', 'Invite link'], ['request', 'Join request']]
+        .map(([id, lbl]) => '<button type="button" data-jtab="' + id + '" class="' + (tab === id ? 'active' : '') + '">' + lbl + '</button>').join('') +
+      '</div>' + inner +
+      '<button type="button" class="btn secondary" data-close-modal="1" style="margin-top:10px">Close</button></div></div>';
+  }
+  if (S.modal === 'group-info') {
+    const grp = S.groups[S.activeGroup];
+    if (!grp) return '';
+    const isAdmin = (grp.admins || []).includes(S.wallet.address);
+    const link = makeInviteLink(grp);
+    const hiddenList = Object.keys(S.hiddenUsers);
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>' + esc(grp.name) + '</h3>' +
+      (grp.desc ? '<p class="small muted" style="margin:4px 0 8px">' + esc(grp.desc) + '</p>' : '') +
+      '<div class="card"><div class="row"><span class="k">Type</span><span class="mono">' + (grp.isPublic ? 'Public (open)' : 'Private (encrypted)') + '</span></div>' +
+      '<div class="row"><span class="k">Key epoch</span><span class="mono">#' + (grp.epoch || 1) + '</span></div>' +
+      '<div class="row"><span class="k">Group account</span><span class="mono">' + esc(shortAddr(grp.addr)) + '</span></div></div>' +
+      '<label class="toggle"><span>Mute unread badge</span><input type="checkbox" id="grp-mute" ' + (grp.muted ? 'checked' : '') + '></label>' +
+      (link ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600">Invite link &amp; QR</div>' +
+        qrSvg(link, 160) +
+        '<p class="small warn-text" style="margin:6px 0">Warning: anyone with this link or QR code can join and read this group.</p>' +
+        '<button type="button" class="btn secondary" id="btn-copy-glink" style="min-height:36px;font-size:12px">Copy invite link</button></div>' : '') +
+      (isAdmin ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Invite member (1:1 encrypted)</div>' +
+        '<input class="input" id="gi-addr" placeholder="Member Xahau address (r…)" autocomplete="off">' +
+        '<button type="button" class="btn" id="btn-gi-send" style="margin-top:8px;min-height:38px;font-size:13px" ' + (S.groupBusy ? 'disabled' : '') + '>Send invite</button></div>' : '') +
+      (isAdmin && (grp.requests || []).length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Pending join requests (' + grp.requests.length + ')</div>' +
+        grp.requests.map(r => '<div class="row"><div><div class="mono">' + esc(peerName(r.addr)) + '</div>' + (r.note ? '<div class="small muted">' + esc(r.note) + '</div>' : '') + '</div>' +
+          '<div style="display:flex;gap:4px"><button type="button" class="hide-chat" data-approve-req="' + esc(r.addr) + '">Approve</button><button type="button" class="hide-chat" data-reject-req="' + esc(r.addr) + '">Reject</button></div></div>').join('') +
+        '</div>' : '') +
+      '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Members (' + (grp.members?.length || 0) + ')</div>' +
+      ((grp.members || []).map(m => '<div class="row"><span class="mono">' + esc(peerName(m)) + ((grp.admins || []).includes(m) ? ' · Admin' : '') + '</span>' +
+        (isAdmin && m !== S.wallet.address ? '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' : '') + '</div>').join('') || '<p class="small muted">Open public group</p>') +
+      '</div>' +
+      (hiddenList.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Hidden users (this device)</div>' +
+        hiddenList.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span><button type="button" class="hide-chat" data-unhide-user="' + esc(u) + '">Unhide</button></div>').join('') + '</div>' : '') +
+      '<p class="small muted" style="margin:8px 0">Messages cannot be deleted from the ledger; hiding a user only hides their messages on this device.</p>' +
+      '<div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn secondary" data-close-modal="1">Close</button>' +
+      (!grp.isDefault ? '<button type="button" class="btn key" id="btn-leave-group">Leave group</button>' : '') + '</div></div></div>';
+  }
   if (S.modal === 'delete-chat') {
     return '<div class="modal-bg"><div class="modal"><h3>Delete chat</h3>' +
       '<p class="small muted" style="margin:10px 0">Delete your chat with ' + esc(peerName(S.deletePeer)) + ' from Orbit Chat on all your devices after they sync. Messages stay on the ledger forever; this only hides the chat in Orbit Chat.</p>' +
@@ -1094,13 +1611,14 @@ let lastView = '';
 const drafts = new Map();
 
 function currentView() {
-  return (S.wallet?.address || '') + ':' + S.screen + ':' + (S.screen === 'chat' ? S.activePeer : '') + ':' + (S.modal || '');
+  const target = S.screen === 'chat' ? S.activePeer : S.screen === 'group' ? S.activeGroup : '';
+  return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '');
 }
 function messageDraftKey(peer) {
   return (S.wallet?.address || '') + ':message:' + peer;
 }
 function draftKey(id) {
-  if (id === 'inp-msg') return messageDraftKey(S.activePeer);
+  if (id === 'inp-msg') return messageDraftKey(S.screen === 'group' ? S.activeGroup : S.activePeer);
   return (S.wallet?.address || '') + ':' + id;
 }
 function captureDrafts(root) {
@@ -1188,13 +1706,13 @@ function render(background = false) {
     const convos = getConversationList();
     body = '<div class="content" style="padding-bottom:4px">' +
       '<div class="top"><div class="top-title"><div class="brand" style="text-align:left;margin:0">Orbit Chat</div><div class="sub" style="text-align:left">Xahau Testnet · ' + (S.keyRegistered ? 'Encrypted ✓' : 'Registering keys…') + '</div></div>' +
-      '<button class="btn newchat-btn" id="btn-new-chat">+ New chat</button></div>' +
+      '<div class="top-btns"><button class="btn newchat-btn" id="btn-new-chat">+ Chat</button><button class="btn secondary newchat-btn" id="btn-new-group">+ Group</button></div></div>' +
       '<div class="me"><div data-live="me"><div class="mono">' + esc(publicName(S.wallet.address, shortAddr(S.wallet.address))) + '</div><div class="muted" style="font-size:10.5px;margin-top:3px">Balance ' + fmtXah(S.balanceDrops) + ' XAH</div></div>' +
       '<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
       banner +
       '<div class="searchbox">' + ic('search') + '<input id="inp-search" placeholder="Search nickname or wallet address" autocomplete="off" value="' + esc(S.search) + '"></div>' +
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
-      '<div class="section"><span>Your chats</span><span id="chat-count" data-live="chat-count">' + convos.filter(c => !c.hidden).length + ' conversation' + (convos.filter(c => !c.hidden).length === 1 ? '' : 's') + '</span></div>' +
+      '<div class="section"><span>Your chats &amp; groups</span><button type="button" class="help-link" id="btn-open-catalog" style="padding:0;font-size:11.5px">Public groups / Join</button><span id="chat-count" data-live="chat-count">' + convos.filter(c => !c.hidden).length + '</span></div>' +
       '<div class="scroll">' +
       
       '<div id="conversation-results" data-live="conversations">' + conversationRows(convos) + '</div>' +
@@ -1219,12 +1737,12 @@ function render(background = false) {
       '<button class="btn secondary" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Save public nickname') + '</button>' +
       '</form>' + banner +
       '<div class="card history-card" style="margin-top:12px">' +
-      '<h3>Message history</h3>' +
-      '<label class="toggle"><span>Keep history in ledger</span><input type="checkbox" id="keep-history" role="switch" ' + (S.keepHistory ? 'checked' : '') + '></label>' +
-      '<p class="small muted">Saves an encrypted copy of each message you send, readable on any device with your wallet key.</p>' +
-      '<p class="small muted">Restored at login from your last sent message (off if you have sent none). Changing it costs nothing; send a message to record the change on the ledger. Only covers messages you send while it is on. Received messages and earlier messages are not archived; use an export file for those.</p>' +
-      '<p class="small muted">Extra cost: about 0.00009 XAH for a short message (32 bytes), about 0.0002 XAH for 128 bytes.</p>' +
-      '<p class="small warn-text">Warning: anyone who steals your wallet key can read your archived messages. Archives stay on the public ledger permanently; turning this off does not delete them.</p>' +
+      '<h3>Security &amp; History Mode</h3>' +
+      '<label class="toggle"><span>Enhanced security (forward secrecy)</span><input type="checkbox" id="enhanced-security" role="switch" ' + (S.enhancedSecurity ? 'checked' : '') + '></label>' +
+      '<p class="small muted">Default (OFF): Saved history. 1:1 messages use a static pair key (X25519 + one-time ML-KEM-768), encrypted once, so both sides can read full history and group invites on any device with just their wallet key.</p>' +
+      '<p class="small muted">When ON: Enhanced security uses Signal Double Ratchet with no ledger archive. Old messages and private group invites cannot be read on a new device, even by you.</p>' +
+      '<p class="small muted">Restored at login from your latest sent message. Changing this switch is free; your next sent message records it on the ledger.</p>' +
+      '<p class="small warn-text">Warning: in default Saved history mode, anyone who steals your wallet key can read your saved 1:1 and group history permanently.</p>' +
       '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn secondary" id="btn-export-history">Export history</button><button class="btn secondary" id="btn-import-history">Import history</button></div>' +
       '<input type="file" id="history-file" accept=".json,application/json" hidden>' +
       '<p class="small muted" style="margin-top:8px">Moves all sent and received messages on this device, plus encryption state and hidden chats, in a file only your wallet key can open.</p>' +
@@ -1240,7 +1758,8 @@ function render(background = false) {
       ['Activation', 'Send XAH on Xahau Testnet to activate a new wallet (recommended: 1.5 XAH; 1 XAH stays locked as reserve). Then publish your public encryption keys, which costs a transaction fee, so others can write to you.'],
       ['What is public', 'Xahau shows the sender, recipient, time, fee and size of every transaction. Message text is encrypted. Only you and the recipient can read it, unless your wallet key or a device holding the messages is compromised.'],
       ['Why older messages may be missing', 'The app changes encryption keys during a conversation and deletes old keys. Messages already decrypted are stored on that device. A new device discovers your chats automatically and shows a placeholder for messages it cannot decrypt. Messages received through the app account before direct delivery are available only if saved on that device or imported. Inside the xahauwin preview, browser storage may be unavailable; messages and encryption state may then be lost when the page closes.'],
-      ['Keep history in ledger', 'Off by default. At login, the app restores this switch from your latest sent message: on if it has an archive copy, otherwise off. Changing the switch is free. This device keeps your change until your next send records it on the ledger. If browser data is lost, a new login restores the ledger setting. When on, each sent message includes a copy encrypted with a separate key derived from your wallet key, readable on your other devices. Extra cost is about 0.00009 XAH for 32 bytes of text and grows with message length. Received messages are not archived. Archived messages can be shorter because the copy takes space. A stolen wallet key reveals all your archived messages, and archives cannot be deleted from the ledger.'],
+      ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history. Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
+      ['Groups', 'Each group is its own Xahau account (~1 XAH permanently locked reserve) that is blackholed right after creation so nobody controls it. Group messages use Signal-style Sender Keys (XChaCha20-Poly1305) ratcheted per sender. When an admin removes a member, the group secret rotates to a new epoch and is redistributed to remaining members via 1:1 messages; removed members cannot read new messages. Public groups publish their key in the catalog and are readable by anyone. Invite links and QR codes contain the group key in the URL fragment; anyone with the link can join and read. Messages cannot be deleted from the ledger; Mute and Hide user are local to your device.'],
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
       ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. Import the file or paste the data on another device with the same wallet key; the embedded xahauwin page uses copy and paste. Export and import are free.'],
@@ -1264,17 +1783,62 @@ function render(background = false) {
       banner +
       '<div class="messages" id="msg-list" data-live="messages">' +
       '<div class="info">' + ic('lock') + '<div>End-to-end encrypted (X25519 + ML-KEM-768 + Double Ratchet). Senders, recipients and times are public on Xahau.</div></div>' +
-      (msgs.map(m =>
-        '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '">' + esc(m.text) +
-        '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>#' + m.n + ' · ' + esc(m.dhShort) + '</span><span class="ok">sealed on ledger ✓</span></div></div>'
-      ).join('') || '<div class="day">Send the first message to start an encrypted conversation.</div>') +
+      (msgs.map(m => {
+        const ctrl = !m.unavailable && parseGroupControl(m.text);
+        let content = esc(m.text);
+        if (ctrl && ctrl._oc === 'ginv') {
+          const joined = S.groups[ctrl.g] && !S.groups[ctrl.g].left && S.groups[ctrl.g].keys?.[ctrl.e] === ctrl.k;
+          const declined = !!S.declinedInvites[m.txHash];
+          content = '<div class="inv-card"><div style="font-weight:600">📩 Group Invite: ' + esc(ctrl.n || 'Group') + '</div>' +
+            (ctrl.d ? '<div class="small muted" style="margin-top:2px">' + esc(ctrl.d) + '</div>' : '') +
+            '<div class="small muted" style="margin-top:4px">' + (ctrl.p ? 'Public group' : 'Private encrypted group') + ' · Epoch #' + ctrl.e + '</div>' +
+            (!m.out ? (joined ? '<div class="small" style="color:#70e8b2;margin-top:6px">Joined ✓</div>' :
+              declined ? '<div class="small muted" style="margin-top:6px">Declined</div>' :
+              '<div class="btns"><button type="button" class="btn" data-accept-inv="' + esc(m.txHash) + '">Accept</button><button type="button" class="btn secondary" data-decline-inv="' + esc(m.txHash) + '">Decline</button></div>') :
+              '<div class="small muted" style="margin-top:6px">Invite sent</div>') + '</div>';
+        } else if (ctrl && ctrl._oc === 'gkey') {
+          content = '<div class="small muted">🔑 Group key rotated for <b>' + esc(ctrl.n || shortAddr(ctrl.g)) + '</b> (epoch #' + ctrl.e + ')</div>';
+        }
+        return '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '">' + content +
+          '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>' + (m.mode === 'saved' ? 'saved' : '#' + m.n + ' · ' + esc(m.dhShort)) + '</span><span class="ok">sealed ✓</span></div></div>';
+      }).join('') || '<div class="day">Send the first message to start an encrypted conversation.</div>') +
       '</div>' +
       '<div class="composer">' +
       '<div id="emoji-panel">' + emojiPanel() + '</div>' +
       '<form class="compose" id="send-form"><input class="input msg-in" id="inp-msg" placeholder="Write an encrypted message…" autocomplete="off">' +
       '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
       '<button class="btn send" type="submit" ' + (S.sending ? 'disabled' : '') + '>' + ic('send') + '</button></form>' +
-      '<div class="cost" data-live="cost"><span>' + (S.keepHistory ? '≈ 0.00031 XAH / msg with archive (first ≈ 0.0016)' : '≈ 0.00024 XAH / msg (first ≈ 0.0015)') + '</span><span>' + ic('lock') + ' Signed on device</span></div>' +
+      '<div class="cost" data-live="cost"><span>' + (S.enhancedSecurity ? 'Enhanced · ≈ 0.00024 XAH / msg (first ≈ 0.0015)' : 'Saved history · ≈ 0.00020 XAH / msg (first ≈ 0.0016)') + '</span><span>' + ic('lock') + ' Signed on device</span></div>' +
+      '</div>';
+  } else if (S.screen === 'group') {
+    const grp = S.groups[S.activeGroup];
+    const msgs = S.messages.filter(m => m.isGroup && m.peerAddr === S.activeGroup && !S.hiddenUsers[m.from]);
+    body = '<div class="chathead">' +
+      '<button class="back" id="btn-back">' + ic('back') + '</button>' +
+      '<div class="avatar">#</div>' +
+      '<div style="flex:1;min-width:0"><div class="line"><span class="name" style="font-size:15px">' + esc(grp?.name || 'Group') + '</span><span class="g-tag">' + (grp?.isPublic ? 'Public' : 'Group') + '</span></div>' +
+      '<div class="mono muted" style="font-size:10px;margin-top:2px">' + (grp?.isPublic ? 'Public · readable by anyone' : (grp?.members?.length || 1) + ' members · epoch #' + (grp?.epoch || 1)) + '</div></div>' +
+      '<button type="button" class="hide-chat" id="btn-group-info">Info</button>' +
+      '</div>' +
+      banner +
+      (grp?.removedEpoch ? '<div class="banner err" style="margin:6px 14px">Group key was rotated to epoch #' + grp.removedEpoch + '. You do not have the new key and cannot read new messages.</div>' : '') +
+      '<div class="messages" id="msg-list" data-live="messages">' +
+      '<div class="info">' + ic('lock') + '<div>' + (grp?.isPublic
+        ? 'Public group on Xahau. Its key is public and anyone can read messages. Use Info to mute or hide users locally.'
+        : 'Encrypted with Signal-style Sender Keys (XChaCha20-Poly1305). Senders and times are public on Xahau.') + '</div></div>' +
+      (msgs.map(m =>
+        '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '">' +
+        (!m.out ? '<div class="sender"><span>' + esc(peerName(m.from)) + '</span><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button></div>' : '') +
+        esc(m.text) +
+        '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>'
+      ).join('') || '<div class="day">No messages in this group yet.</div>') +
+      '</div>' +
+      '<div class="composer">' +
+      '<div id="emoji-panel">' + emojiPanel() + '</div>' +
+      '<form class="compose" id="group-send-form"><input class="input msg-in" id="inp-msg" placeholder="Write to group…" autocomplete="off">' +
+      '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
+      '<button class="btn send" type="submit" ' + (S.sending ? 'disabled' : '') + '>' + ic('send') + '</button></form>' +
+      '<div class="cost"><span>≈ 0.00024 XAH / msg · Sender Keys</span><span>' + ic('lock') + ' Signed on device</span></div>' +
       '</div>';
   }
 
@@ -1389,18 +1953,181 @@ function wireEvents() {
       ? (S.keyRegistered ? 'chats' : S.activated ? 'register' : 'activate') : back;
     render();
   });
-  on('keep-history', 'change', async e => {
-    const enabled = e.target.checked;
+  on('enhanced-security', 'change', e => {
+    S.enhancedSecurity = e.target.checked;
+    const latest = latestSentHistory();
+    S.historySetting = { key: 'settings', enhancedSecurity: S.enhancedSecurity, after: latest?.pos || [0, 0], ...(S.historyDiscovered ? {} : { pending: true }) };
+    S.store.put('meta', S.historySetting).catch(console.warn);
+    setStatus(S.enhancedSecurity
+      ? 'Enhanced security ON: next messages use Double Ratchet with no ledger archive.'
+      : 'Saved history ON (default): next messages use static pair key, readable on any device with your seed.');
+  });
+  on('btn-new-group', 'click', () => { S.modal = 'create-group'; render(); });
+  on('btn-open-catalog', 'click', () => { S.modal = 'join-group'; S.joinTab = 'catalog'; doOpenCatalog(false); });
+  on('btn-group-info', 'click', () => { S.modal = 'group-info'; render(); });
+  on('btn-do-create-group', 'click', () => {
+    const name = document.getElementById('cg-name')?.value || '';
+    const desc = document.getElementById('cg-desc')?.value || '';
+    const isPublic = !!document.getElementById('cg-public')?.checked;
+    doCreateGroup(name, desc, isPublic);
+  });
+  for (const el of document.querySelectorAll('[data-jtab]')) {
+    el.addEventListener('click', () => {
+      S.joinTab = el.getAttribute('data-jtab');
+      if (S.joinTab === 'catalog' && !S.catalog.length) doOpenCatalog(false);
+      else render();
+    });
+  }
+  on('btn-refresh-cat', 'click', () => doOpenCatalog(true));
+  for (const el of document.querySelectorAll('[data-join-cat]')) {
+    el.addEventListener('click', async () => {
+      const addr = el.getAttribute('data-join-cat');
+      const item = S.catalog.find(x => x.addr === addr);
+      if (!item) return;
+      applyJoinedGroup({ addr: item.addr, name: item.name, desc: item.desc, secretB64: item.secretB64, epoch: 1, isPublic: true });
+      await saveGroups();
+      S.modal = null;
+      S.activeGroup = item.addr;
+      S.screen = 'group';
+      render();
+      syncAll();
+    });
+  }
+  on('btn-do-join-link', 'click', async () => {
+    const raw = document.getElementById('jg-link')?.value || '';
+    const parsed = parseInviteLink(raw);
+    if (!parsed) { setStatus('Invalid invite link.', true); return; }
+    applyJoinedGroup(parsed);
+    await saveGroups();
+    S.modal = null;
+    S.activeGroup = parsed.addr;
+    S.screen = 'group';
+    setStatus('Joined group ' + parsed.name + ' ✓');
+    syncAll();
+  });
+  on('btn-do-join-req', 'click', async () => {
+    const addr = (document.getElementById('jr-addr')?.value || '').trim();
+    const adminAddr = (document.getElementById('jr-admin')?.value || '').trim();
+    const note = document.getElementById('jr-note')?.value || '';
     try {
-      const setting = { key: 'settings', keepHistory: enabled,
-        ...(S.historyDiscovered ? { after: latestSentHistory()?.pos || [0, 0] } : { pending: true }) };
-      await S.store.put('meta', setting);
-      S.historySetting = setting;
-      S.keepHistory = enabled;
-      setStatus(enabled ? 'Archive enabled for messages you send from now on.' : 'Archive disabled for new messages.');
+      let adminXPub = null;
+      if (adminAddr && isValidAddress(adminAddr)) {
+        const ak = await fetchPeerKeys(adminAddr);
+        if (ak) adminXPub = ak.xPub;
+      }
+      await sendJoinRequest(S.wallet, addr, adminXPub, note);
+      S.modal = null;
+      setStatus('Join request sent to ' + shortAddr(addr) + ' ✓');
+    } catch (err) { setStatus('Join request failed: ' + (err.message || err), true); }
+  });
+  on('grp-mute', 'change', async e => {
+    const grp = S.groups[S.activeGroup];
+    if (!grp) return;
+    grp.muted = e.target.checked;
+    await saveGroups();
+    render();
+  });
+  on('btn-copy-glink', 'click', () => {
+    const grp = S.groups[S.activeGroup];
+    if (grp) navigator.clipboard?.writeText(makeInviteLink(grp));
+    setStatus('Invite link copied ✓');
+  });
+  on('btn-gi-send', 'click', () => {
+    const grp = S.groups[S.activeGroup];
+    const addr = (document.getElementById('gi-addr')?.value || '').trim();
+    if (grp) doInviteMember(grp, addr);
+  });
+  for (const el of document.querySelectorAll('[data-remove-member]')) {
+    el.addEventListener('click', () => {
+      const grp = S.groups[S.activeGroup];
+      if (grp) doRemoveMember(grp, el.getAttribute('data-remove-member'));
+    });
+  }
+  for (const el of document.querySelectorAll('[data-approve-req]')) {
+    el.addEventListener('click', () => {
+      const grp = S.groups[S.activeGroup];
+      if (grp) doInviteMember(grp, el.getAttribute('data-approve-req'));
+    });
+  }
+  for (const el of document.querySelectorAll('[data-reject-req]')) {
+    el.addEventListener('click', async () => {
+      const grp = S.groups[S.activeGroup];
+      const addr = el.getAttribute('data-reject-req');
+      if (!grp) return;
+      grp.requests = (grp.requests || []).filter(r => r.addr !== addr);
+      grp.dismissedReq = [...new Set([...(grp.dismissedReq || []), addr])];
+      await saveGroups();
+      render();
+    });
+  }
+  on('btn-leave-group', 'click', async () => {
+    const grp = S.groups[S.activeGroup];
+    if (!grp || grp.isDefault) return;
+    grp.left = true;
+    await saveGroups();
+    S.modal = null;
+    S.screen = 'chats';
+    setStatus('Left group ' + grp.name);
+  });
+  for (const el of document.querySelectorAll('[data-hide-user]')) {
+    el.addEventListener('click', async () => {
+      const u = el.getAttribute('data-hide-user');
+      S.hiddenUsers[u] = true;
+      await saveHiddenUsers();
+      setStatus('Hid messages from ' + peerName(u) + ' on this device.');
+    });
+  }
+  for (const el of document.querySelectorAll('[data-unhide-user]')) {
+    el.addEventListener('click', async () => {
+      const u = el.getAttribute('data-unhide-user');
+      delete S.hiddenUsers[u];
+      await saveHiddenUsers();
+      render();
+    });
+  }
+  for (const el of document.querySelectorAll('[data-accept-inv]')) {
+    el.addEventListener('click', async () => {
+      const h = el.getAttribute('data-accept-inv');
+      const m = S.messages.find(x => x.txHash === h);
+      const ctrl = m && parseGroupControl(m.text);
+      if (!ctrl) return;
+      applyJoinedGroup({ addr: ctrl.g, name: ctrl.n, desc: ctrl.d, secretB64: ctrl.k, epoch: ctrl.e, isPublic: !!ctrl.p, admin: ctrl.a || m.from });
+      await saveGroups();
+      S.activeGroup = ctrl.g;
+      S.screen = 'group';
+      setStatus('Joined group ' + (ctrl.n || shortAddr(ctrl.g)) + ' ✓');
+      syncAll();
+    });
+  }
+  for (const el of document.querySelectorAll('[data-decline-inv]')) {
+    el.addEventListener('click', async () => {
+      const h = el.getAttribute('data-decline-inv');
+      S.declinedInvites[h] = true;
+      await S.store.put('meta', { key: 'declined-invites', items: S.declinedInvites }).catch(console.warn);
+      render();
+    });
+  }
+  on('group-send-form', 'submit', async e => {
+    e.preventDefault();
+    const inp = document.getElementById('inp-msg');
+    const txt = inp?.value || '';
+    const grp = S.groups[S.activeGroup];
+    if (!txt.trim() || !grp || S.sending) return;
+    clearDraft('inp-msg');
+    S.sending = true;
+    setStatus('Encrypting & sealing group message…');
+    try {
+      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages);
+      await saveMessage(msg);
+      sortMessages();
+      markRead(grp.addr);
+      S.balanceDrops -= Number(res.fee || 0);
+      setStatus('Sealed on ledger ✓ (' + (res.fee / 1e6).toFixed(6) + ' XAH)');
     } catch (err) {
-      e.target.checked = S.keepHistory;
-      setStatus('Could not save this setting.', true);
+      setStatus('Group send failed: ' + (err.message || err), true);
+    } finally {
+      S.sending = false;
+      render(true);
     }
   });
   on('btn-export-history', 'click', () => exportHistory().catch(e => setStatus('Export failed: ' + (e.message || e), true)));
@@ -1506,13 +2233,20 @@ window.__ORBIT__ = {
     publicNick: directory.get(S.wallet?.address)?.nick || '',
     directoryLoading: !!S.directoryLoading,
     balanceDrops: S.balanceDrops,
+    enhancedSecurity: S.enhancedSecurity,
     sessions: S.sessions,
+    groups: S.groups,
     messages: S.messages,
+    unreadTotal: totalUnread(),
+    unreadByAddr: Object.fromEntries([...Object.keys(S.sessions), ...Object.keys(S.groups)].map(a => [a, unreadCount(a)])),
     errorMsg: S.errorMsg,
     statusMsg: S.statusMsg,
   }),
   syncNow: () => syncAll(),
+  makeInviteLink: addr => S.groups[addr] ? makeInviteLink(S.groups[addr]) : '',
 };
+const bootInv = parseInviteLink(window.location.hash || '');
+if (bootInv) S.pendingInviteLink = bootInv;
 
 // Boot: restore wallet from localStorage if present
 const savedSeed = lsGet(SEED_KEY);

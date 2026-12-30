@@ -1,5 +1,6 @@
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { x25519 } from '@noble/curves/ed25519.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { utf8, fromUtf8, concat, toB64, fromB64, decodeAddress, encodeAddress } from './xahau.js';
 
@@ -21,6 +22,44 @@ export function sealArchive(w, to, text) {
 }
 export function openArchive(w, from, to, data) {
   return fromUtf8(open(w, 'ledger-archive-v1', data, archiveAad(from, to)));
+}
+
+export function sealPairKem(w, peer, kemSs) {
+  return seal(w, 'ledger-archive-v1', kemSs, utf8('OrbitChat-pair-kem-v2:' + w.address + ':' + peer));
+}
+export function openPairKem(w, peer, data) {
+  const plain = open(w, 'ledger-archive-v1', data, utf8('OrbitChat-pair-kem-v2:' + w.address + ':' + peer));
+  if (plain.length !== 32) throw new Error('Invalid pair KEM archive.');
+  return plain;
+}
+
+export function sealGroupSelf(w, groupAddr, obj) {
+  return seal(w, 'ledger-archive-v1', utf8(JSON.stringify(obj)), utf8('OrbitChat-group-self-v1:' + w.address + ':' + groupAddr));
+}
+export function openGroupSelf(w, groupAddr, data) {
+  return JSON.parse(fromUtf8(open(w, 'ledger-archive-v1', data, utf8('OrbitChat-group-self-v1:' + w.address + ':' + groupAddr))));
+}
+
+// Ephemeral X25519 sealed box for optional join-request note to group admin.
+export function sealNoteToPeer(peerXPub, groupAddr, senderAddr, text) {
+  const ephPriv = new Uint8Array(32);
+  crypto.getRandomValues(ephPriv);
+  const ephPub = x25519.getPublicKey(ephPriv);
+  const dh = x25519.getSharedSecret(ephPriv, peerXPub);
+  const key = hkdf(sha256, dh, utf8('OrbitGroup-join-v1:' + groupAddr), utf8(senderAddr), 32);
+  const nonce = new Uint8Array(24);
+  crypto.getRandomValues(nonce);
+  const aad = utf8('OrbitGroup-join-v1:' + groupAddr + ':' + senderAddr);
+  return concat(ephPub, nonce, xchacha20poly1305(key, nonce, aad).encrypt(utf8(text)));
+}
+export function openNoteFromPeer(myXPriv, groupAddr, senderAddr, data) {
+  if (data.length < 72) throw new Error('Join note too short.');
+  const ephPub = data.slice(0, 32);
+  const nonce = data.slice(32, 56);
+  const dh = x25519.getSharedSecret(myXPriv, ephPub);
+  const key = hkdf(sha256, dh, utf8('OrbitGroup-join-v1:' + groupAddr), utf8(senderAddr), 32);
+  const aad = utf8('OrbitGroup-join-v1:' + groupAddr + ':' + senderAddr);
+  return fromUtf8(xchacha20poly1305(key, nonce, aad).decrypt(data.slice(56)));
 }
 
 export function createBackup(w, payload) {

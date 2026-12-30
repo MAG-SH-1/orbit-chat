@@ -1,14 +1,12 @@
-import { fileURLToPath as _orbitFileURL } from 'node:url';
-const _orbitPath = p => _orbitFileURL(new URL(p, import.meta.url));
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import esbuild from 'esbuild';
-import { minify } from 'terser';
+import { minify } from '/workspace/lex117/node_modules/terser/dist/bundle.min.js';
 
-const deploy = JSON.parse(fs.readFileSync(_orbitPath('../hook/deploy-result.json'), 'utf8'));
+const deploy = JSON.parse(fs.readFileSync('/workspace/lex125-msg/mvp/hook/deploy-result.json', 'utf8'));
 
 const res = await esbuild.build({
-  entryPoints: [_orbitPath('./src/app.js')],
+  entryPoints: ['/workspace/lex125-msg/mvp/pwa/src/app.js'],
   bundle: true,
   minify: true,
   format: 'iife',
@@ -26,6 +24,7 @@ let bundle = res.outputFiles[0].text
 const css = `*{box-sizing:border-box;margin:0;padding:0}
 html,body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#dfe8ff;background:#02040a;min-height:100vh}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+svg.qr{width:168px;height:168px;stroke:none;border-radius:10px;background:#fff;display:block;margin:8px auto}
 button,input,a{font:inherit;color:inherit}
 button{cursor:pointer}
 #app{display:flex;justify-content:center;min-height:100vh;background:#02040a}
@@ -121,13 +120,23 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .banner.ok{background:#0f2a1e;border:1px solid #2fd28a;color:#7ff4ba}
 .banner.err{background:#2d1215;border:1px solid #d94c4c;color:#ffa3a3}
 .modal-bg{position:fixed;inset:0;background:#02040acc;display:flex;align-items:center;justify-content:center;padding:18px;z-index:50}
-.modal{width:100%;max-width:360px;background:#0b1430;border:1px solid #2e4274;border-radius:16px;padding:16px}
+.modal{width:100%;max-width:360px;max-height:88vh;overflow-y:auto;background:#0b1430;border:1px solid #2e4274;border-radius:16px;padding:16px}
+.badge{display:inline-flex;align-items:center;justify-content:center;min-width:19px;height:19px;padding:0 5px;border-radius:10px;background:#3a7bff;color:#fff;font-size:11px;font-weight:700;flex:none}
+.navbtn{position:relative}.navbtn .badge{position:absolute;top:2px;right:4px;min-width:17px;height:17px;font-size:10px}
+.g-tag{font-size:10px;padding:1px 6px;border-radius:6px;background:#192c5c;color:#9bbcff;border:1px solid #35569c;flex:none}
+.sender{font-size:11px;color:#8fb4ff;font-weight:600;margin-bottom:4px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.hide-u{background:none;border:0;color:#7e8eb4;font-size:10px;text-decoration:underline;padding:0}
+.inv-card{border:1px solid #3d5ea8;background:#0e1c42;border-radius:11px;padding:9px;margin-top:2px}
+.inv-card .btns{display:flex;gap:6px;margin-top:8px}.inv-card .btn{min-height:34px;padding:6px 10px;font-size:12px}
+.tabs{display:flex;gap:6px;margin:10px 0}.tabs button{flex:1;min-height:34px;padding:6px;border-radius:9px;border:1px solid #2e4274;background:#0d1838;color:#b8c7ea;font-size:12px}
+.tabs button.active{background:#2d56bd;border-color:#638fff;color:#fff}
+.top-btns{display:flex;gap:6px;flex:none}
 `;
 
 bundle = (await minify(bundle, { compress: { passes: 3 }, mangle: true, format: { comments: false } })).code;
 const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · Xahau Testnet</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
 
-fs.writeFileSync(_orbitPath('./index.html'), html);
+fs.writeFileSync('/workspace/lex125-msg/mvp/pwa/index.html', html);
 const gz = zlib.gzipSync(Buffer.from(html), { level: 9 });
 const b64 = gz.toString('base64');
 console.log(JSON.stringify({

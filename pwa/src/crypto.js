@@ -1,4 +1,4 @@
-import { x25519 } from '@noble/curves/ed25519.js';
+import { x25519, ed25519 } from '@noble/curves/ed25519.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
@@ -195,4 +195,96 @@ export function deserializeState(j) {
     skipped: j.skipped || {},
     dhSteps: j.dhSteps || 0,
   };
+}
+
+// ===== Default "Saved history" static pair key (X25519 + one-time ML-KEM-768) =====
+export function establishPairKem(peerKemPub) {
+  return ml_kem768.encapsulate(peerKemPub); // { cipherText, sharedSecret }
+}
+export function recoverPairKem(myId, kemCt) {
+  return ml_kem768.decapsulate(kemCt, myId.kemSec);
+}
+export function derivePairKey(myId, peerXPub, kemSs, addrA, addrB) {
+  const dh = x25519.getSharedSecret(myId.xPriv, peerXPub);
+  const pair = addrA < addrB ? addrA + ':' + addrB : addrB + ':' + addrA;
+  return hkdf(sha256, concat(dh, kemSs), utf8('OrbitChat-pair-v2:' + pair), utf8('pair-key'), 32);
+}
+export function pairEncrypt(pairKey, from, to, plaintext, isHandshake = false) {
+  const nonce = new Uint8Array(24);
+  crypto.getRandomValues(nonce);
+  const mk = hkdf(sha256, pairKey, nonce, utf8('OrbitChat-msg-v2:' + from + ':' + to), 32);
+  const aad = utf8(JSON.stringify(['OrbitChat-v2', from, to, toB64(nonce)]));
+  const ct = xchacha20poly1305(mk, nonce, aad).encrypt(utf8(plaintext));
+  return {
+    envelope: { v: 2, ...(isHandshake ? { hs: 1 } : {}), iv: toB64(nonce), ct: toB64(ct) },
+    mkFp: toHex(sha256(mk)).slice(0, 12),
+  };
+}
+export function pairDecrypt(pairKey, from, to, env) {
+  const nonce = fromB64(env.iv);
+  const mk = hkdf(sha256, pairKey, nonce, utf8('OrbitChat-msg-v2:' + from + ':' + to), 32);
+  const aad = utf8(JSON.stringify(['OrbitChat-v2', from, to, env.iv]));
+  const pt = xchacha20poly1305(mk, nonce, aad).decrypt(fromB64(env.ct));
+  return { text: fromUtf8(pt), mkFp: toHex(sha256(mk)).slice(0, 12) };
+}
+
+// ===== Groups: Signal-style Sender Keys (per-member ratcheted chain key) =====
+export function senderChainKey0(groupSecret, groupAddr, epoch, senderAddr) {
+  return hkdf(sha256, groupSecret, utf8('OrbitGroup-v1:' + groupAddr + ':' + epoch), utf8('sender:' + senderAddr), 32);
+}
+export function senderStep(ck) {
+  const mk = hmac(sha256, ck, new Uint8Array([0x01]));
+  const nextCk = hmac(sha256, ck, new Uint8Array([0x02]));
+  return { mk, nextCk };
+}
+export function senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, n) {
+  if (!Number.isInteger(n) || n < 0 || n > 10000) throw new Error('Invalid group message index');
+  let ck = senderChainKey0(groupSecret, groupAddr, epoch, senderAddr);
+  let mk;
+  for (let i = 0; i <= n; i++) {
+    const step = senderStep(ck);
+    mk = step.mk;
+    ck = step.nextCk;
+  }
+  return mk;
+}
+export function groupEncrypt(groupSecret, groupAddr, epoch, senderAddr, n, text) {
+  const mk = senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, n);
+  const nonce = new Uint8Array(24);
+  crypto.getRandomValues(nonce);
+  const aad = utf8(JSON.stringify(['OrbitGroup-msg-v1', groupAddr, senderAddr, epoch, n]));
+  const ct = xchacha20poly1305(mk, nonce, aad).encrypt(utf8(text));
+  return {
+    envelope: { v: 1, e: epoch, n, iv: toB64(nonce), ct: toB64(ct) },
+    mkFp: toHex(sha256(mk)).slice(0, 12),
+  };
+}
+export function groupDecrypt(groupSecret, groupAddr, epoch, senderAddr, env) {
+  const mk = senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, env.n);
+  const nonce = fromB64(env.iv);
+  const aad = utf8(JSON.stringify(['OrbitGroup-msg-v1', groupAddr, senderAddr, epoch, env.n]));
+  const pt = xchacha20poly1305(mk, nonce, aad).decrypt(fromB64(env.ct));
+  return { text: fromUtf8(pt), mkFp: toHex(sha256(mk)).slice(0, 12) };
+}
+export function sealGroupState(groupSecret, groupAddr, epoch, obj) {
+  const key = hkdf(sha256, groupSecret, utf8('OrbitGroup-state-v1:' + groupAddr), utf8('epoch:' + epoch), 32);
+  const nonce = new Uint8Array(24);
+  crypto.getRandomValues(nonce);
+  const aad = utf8('OrbitGroup-state-v1:' + groupAddr + ':' + epoch);
+  const ct = xchacha20poly1305(key, nonce, aad).encrypt(utf8(JSON.stringify(obj)));
+  return { iv: toB64(nonce), ct: toB64(ct) };
+}
+export function openGroupState(groupSecret, groupAddr, epoch, ivB64, ctB64) {
+  const key = hkdf(sha256, groupSecret, utf8('OrbitGroup-state-v1:' + groupAddr), utf8('epoch:' + epoch), 32);
+  const aad = utf8('OrbitGroup-state-v1:' + groupAddr + ':' + epoch);
+  return JSON.parse(fromUtf8(xchacha20poly1305(key, fromB64(ivB64), aad).decrypt(fromB64(ctB64))));
+}
+export function signGroupPayload(wallet, groupAddr, epoch, payloadStr) {
+  const msg = sha256(utf8('OrbitGroup-sig-v1:' + groupAddr + ':' + epoch + ':' + payloadStr));
+  return toB64(wallet.sign(msg));
+}
+export function verifyGroupPayload(pubKey33, groupAddr, epoch, payloadStr, sigB64) {
+  if (!pubKey33 || pubKey33.length !== 33 || pubKey33[0] !== 0xED) return false;
+  const msg = sha256(utf8('OrbitGroup-sig-v1:' + groupAddr + ':' + epoch + ':' + payloadStr));
+  try { return ed25519.verify(fromB64(sigB64), msg, pubKey33.slice(1)); } catch { return false; }
 }

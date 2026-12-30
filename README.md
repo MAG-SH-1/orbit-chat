@@ -26,19 +26,21 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 15 chunks; see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 18 chunks (`pwac1`–`pwac18`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
-- **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. Optional archive copies use an `OCA` memo.
+- **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
 - **Loading chats.** At login the app reads the user's own transaction history and rebuilds the chat list. Public encryption keys for a known address are read from that address's history. Nickname search runs only when requested and scans up to three recent pages of the app account's history.
-- **Hook.** `hook/orbit_msg.c` validates `REG` and `DEL` transactions sent to the app account and rejects other operations. It stores no hook state. Direct messages do not execute this hook; the client discards malformed messages and messages it cannot decrypt.
+- **Hook.** `hook/orbit_msg.c` validates `REG`, `DEL` and public group catalog `GRP` transactions sent to the app account and rejects other operations. It stores no hook state. Direct messages do not execute this hook; the client discards malformed messages and messages it cannot decrypt.
 
 ### Repository layout
 
 | Path | Contents |
 | --- | --- |
 | `pwa/src/app.js` | User interface, wallet login, ledger synchronization, chat management |
-| `pwa/src/crypto.js` | Hybrid handshake and Double Ratchet |
+| `pwa/src/crypto.js` | Saved history pair keys, hybrid handshake, Double Ratchet and group Sender Keys |
+| `pwa/src/groups.js` | Group creation, synchronization, membership and public catalog |
+| `pwa/src/qr.js` | SVG QR code encoder for invite links |
 | `pwa/src/archive.js` | Ledger archive, encrypted backup files, deletion markers |
 | `pwa/src/xahau.js`, `pwa/src/ripemd160.js` | Wallet derivation, transaction serialization, signing and RPC |
 | `pwa/src/directory.js` | Registration and nickname lookup |
@@ -54,6 +56,19 @@ Login and polling
 Cryptographic primitives come from the noble libraries (`@noble/curves`, `@noble/ciphers`, `@noble/hashes`, `@noble/post-quantum`). Ed25519 transaction signing is bundled into the app.
 
 1. **Identity keys.** HKDF-SHA256 derives separate X25519 and ML-KEM-768 identity keys from the wallet's entropy. These are separate from the Ed25519 transaction-signing key.
+### Default mode: Saved history
+
+This is the default for direct messages. It does not use the Double Ratchet and does not add archive copies to each message.
+
+- HKDF-SHA256 combines X25519 between the two users' long-term identity keys with a one-time ML-KEM-768 shared secret, which the first message between the pair establishes.
+- That first message carries the ML-KEM-768 ciphertext for the recipient and the same secret sealed to the sender's own archive key. Both users can therefore recover the pair key from their wallet key on any device.
+- Each message (`OC1`, `v: 2`) is encrypted once with XChaCha20-Poly1305. The per-message key is derived with HKDF from the pair key and a random 24-byte nonce, binding sender and recipient.
+- This mode has no forward secrecy: anyone who obtains a user's wallet key can decrypt that user's Saved history messages, which remain on the ledger forever.
+
+### Optional mode: Enhanced security (forward secrecy)
+
+Enable this in Wallet & Settings. It is off by default. Messages use the Double Ratchet (`OC1`, `v: 1`) and add no archive copies.
+
 2. **Hybrid handshake.** The sender combines static and ephemeral X25519 shared secrets with an ML-KEM-768 shared secret using HKDF-SHA256. The derivation binds the sender and recipient addresses. The handshake carries the sender's ephemeral public key and the ML-KEM ciphertext.
 3. **Double Ratchet.** After the handshake, a Signal-style Double Ratchet advances separate sending and receiving chains. A new X25519 exchange refreshes the root key when replies arrive. Used message keys are discarded. Up to 64 skipped messages can be retained for out-of-order delivery.
 4. **Message encryption.** Each message uses XChaCha20-Poly1305 with a random 24-byte nonce. The ratchet header is authenticated as additional data.
@@ -78,14 +93,37 @@ Local storage is a different boundary: decrypted messages and ratchet state are 
 
 ## History and chat management
 
-Old ratchet message keys are deleted, so a new device cannot generally decrypt earlier messages from the wallet key alone. It still discovers chats and shows a placeholder for unavailable messages.
+At login, the app infers the current mode from the user's latest sent direct message. A local change to the switch applies to the next messages. Switching modes does not change messages already sent.
 
-The user can choose either or both recovery options:
+Saved history messages can be read by both sender and recipient on a new device using only their wallet key. Ratchet message keys are deleted, so a new device cannot generally decrypt earlier Enhanced security messages from the wallet key alone. It still discovers chats and shows a placeholder for unavailable messages.
 
-- **Keep history in ledger.** Off by default. When enabled, each newly sent message includes an additional copy encrypted with a key derived from the sender's wallet key. Any device signed in with that wallet can read the copy. It applies only to future sent messages; received messages are not archived this way. At login, the app restores the switch from the user's latest sent message, unless a local change is pending. Anyone who obtains the wallet key can decrypt all of that user's archived messages.
+Other recovery data:
+
+- **Legacy ledger archives.** Earlier versions could attach a separate archive copy to each sent message. The app can still read those copies; new messages do not add them.
 - **Export and import.** Wallet & Settings exports the device's sent and received messages, encryption state and hidden chats as data encrypted with a key derived from the wallet. Import it on another device using the same wallet. The embedded xahauwin page supports copying and pasting the backup data. Export and import are free. Stop using the old device after exporting; using the same ratchet conversations on two devices can break decryption.
 
 Opening the app inside the xahauwin page may leave only in-memory storage. Use **Open in new window** to keep browser data between reloads.
+
+## Groups
+
+The creator funds a new Xahau account for each group, sets its regular key to `rrrrrrrrrrrrrrrrrrrrBZbvji`, disables its master key and discards the group's wallet key. The account can then only serve as a destination for group transactions, and the XAH sent to it cannot be recovered. Group members and administrators are recorded in Ed25519-signed group state transactions (`GST`, `OGS` memo), which the app verifies.
+
+Group messages are `GMSG` Invoke transactions (`OGM` memo) sent to the group account, so the app reads the group's own `account_tx` history. Each member has a Sender Key chain derived from the group secret, the group address, the key epoch and the sender's address. Messages use XChaCha20-Poly1305 with those values as authenticated data. Removing a member starts a new epoch with a new group secret, which is sent to the remaining members. A removed member can still read messages from earlier epochs whose keys they already have. Group accounts have no hook; the app itself checks signatures and membership.
+
+In Saved history mode, invitations and new group secrets are delivered as Saved history direct messages, and the admin's group state includes a copy of the secret sealed to the admin, so the group can be recovered with the wallet key. People who joined only through an invite link need that link again on a new device unless they also received the secret by an invitation.
+
+Four ways to join:
+
+1. **Admin invitation.** An encrypted direct message appears as a card with Accept and Decline buttons.
+2. **Invite link or QR code.** The link or QR code contains the group secret. Anyone who gets it can join and read the group. In the embedded xahauwin view, paste the link into **Public groups / Join**.
+3. **Join request.** A `JOIN` transaction to the group account, with an optional note encrypted to the admin. The admin can approve it by sending an invitation, or reject it.
+4. **Public catalog.** `GRP` transactions publish public groups to the app account. The catalog loads only when requested. Public group keys are public, so anyone can read those groups.
+
+Every user automatically joins the built-in public general chat **Orbit Chat** (`r4djMiKF9v5at26HcMhsPfawheRTEmdYcz`). Its public description is in `hook/default-group.json`; the key in that file is intentionally public and is not a wallet key.
+
+Mute a group or hide a user's messages locally. This only changes what the app shows on that device; the messages remain on the ledger.
+
+Unread badges appear next to each chat and group, and the Chats tab shows the total, excluding muted groups. Read markers are stored locally and cost nothing. On the first login on a device, existing messages are marked as read.
 
 ### Hiding and deleting chats
 
@@ -100,15 +138,19 @@ Approximate testnet figures. The wallet queries the fee before signing, and fees
 | --- | --- |
 | Activate a new wallet | Recommended 1.5 XAH; 1 XAH stays locked as reserve |
 | Register or update public keys and nickname | One transaction fee, paid in XAH |
-| Short message | 0.00024 XAH (estimated) |
-| Short message with archive copy | About 0.00031 XAH (estimated) |
-| First message with key exchange | About 0.0015–0.0016 XAH |
-| Delete chat marker | About 0.0031 XAH |
-| Read messages, hide/unhide chats, export/import | Free |
+| Saved history: first message with key exchange (measured) | 0.001504 XAH (1,504 drops) |
+| Saved history: short message (measured) | 0.000150 XAH (150 drops) |
+| Enhanced security: first message with key exchange (measured) | 0.001488 XAH (1,488 drops) |
+| Enhanced security: short message (measured) | 0.000237 XAH (237 drops) |
+| Create a private group, disable its account keys and publish its state (measured) | 1.000919 XAH, including 1.0002 XAH sent to the group account |
+| Short group message (measured) | 0.000169 XAH (169 drops) |
+| Publish a group to the public catalog (measured) | 0.003638 XAH |
+| Delete chat marker (earlier measurement) | About 0.0031 XAH |
+| Read messages, mark as read, mute, hide/unhide chats, export/import | Free |
 | Publish one app chunk or the loader | About 0.0049 XAH per changed account |
 | Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |
 
-Installing a hook costs substantially more than sending a message; the two hook installations during the direct-delivery change together cost about 1.86 testnet XAH. Combined encoded message and archive memos are limited to 980 bytes by the client, so archived messages have less room for text.
+Installing a hook costs substantially more than sending a message; the two hook installations during the direct-delivery change together cost about 1.86 testnet XAH. Combined encoded message and archive memos are limited to 980 bytes by the client, so legacy archived messages have less room for text.
 
 ## Build and publish
 
@@ -190,6 +232,7 @@ python3 live-delete-direct.py
 - Direct messages are filtered only by the client. Anyone can send malformed or spam transactions to a wallet; the app ignores them, but they remain in the wallet's ledger history.
 - Nickname search is limited to recent app-account transactions. Use a full wallet address to find other users.
 - Public RPC nodes may rate-limit requests, and login reads the user's account history.
-- Messages are short text. There are no file attachments, group chats or push notifications.
+- Messages are short text. There are no file attachments or push notifications.
+- The default Saved history mode does not provide forward secrecy.
 - The embedded xahauwin view may not persist local data.
 - This repository is a snapshot of an actively developed MVP; its security has not been audited.

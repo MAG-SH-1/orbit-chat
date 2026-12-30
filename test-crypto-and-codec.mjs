@@ -1,19 +1,17 @@
-import { fileURLToPath as _orbitFileURL } from 'node:url';
-const _orbitPath = p => _orbitFileURL(new URL(p, import.meta.url));
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as X from './pwa/src/xahau.js';
 import * as C from './pwa/src/crypto.js';
 
-const req = createRequire(_orbitPath('./package.json'));
+const req = createRequire('/workspace/sector-raid-testnet/');
 const xrpl = req('xrpl');
 const codec = req('ripple-binary-codec');
 const kp = req('ripple-keypairs');
-const T = await import('./scripts/testnet.mjs');
+const T = await import('/workspace/sector-raid-testnet/lib.mjs');
 
 // 1. Cross-check wallet derivation against xrpl.js
-const wallets = JSON.parse(fs.readFileSync(_orbitPath('./testnet-wallets.json'), 'utf8'));
+const wallets = JSON.parse(fs.readFileSync('/workspace/lex125-msg/mvp/testnet-wallets.json', 'utf8'));
 for (const role of ['alice', 'bob', 'carol']) {
   const ours = await X.walletFromSeed(wallets[role].seed);
   const ref = xrpl.Wallet.fromSeed(wallets[role].seed);

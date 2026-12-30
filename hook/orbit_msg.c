@@ -17,8 +17,6 @@ int64_t hook(uint32_t reserved) {
 
     // REG Blob = X25519 public key (32) || ML-KEM-768 public key (1184) || optional nickname.
     if (op[0] == 'R' && op[1] == 'E' && op[2] == 'G') {
-        // Slots serialize variable-length fields with their length prefix.
-        // All accepted Blob sizes (193..12480) use a two-byte prefix.
         uint8_t data[KEYS_LEN + 24 + 2];
         if (slot_subfield(1, sfBlob, 2) < 0)
             rollback(SBUF("OrbitChat: no Blob"), 10);
@@ -52,8 +50,6 @@ int64_t hook(uint32_t reserved) {
         if (slot_subfield(1, sfHookParameters, 2) < 0 || slot_count(2) != 1)
             rollback(SBUF("OrbitChat: DEL parameters"), 31);
 
-        // Canonical Memos content: EA 7C 03 'O' 'C' 'D' 7D <len> <encrypted data> E1.
-        // Exact framing requires one memo and rejects extra fields.
         uint8_t memos[168];
         int64_t ml = otxn_field(SBUF(memos), sfMemos);
         if (ml < 9)
@@ -66,6 +62,42 @@ int64_t hook(uint32_t reserved) {
             rollback(SBUF("OrbitChat: bad DEL memo size"), 34);
 
         accept(SBUF("OrbitChat: deletion marker accepted"), 0);
+    }
+
+    // GRP: public group catalog announcement; one OGR memo (60..380 B), no Blob, no TO, no state.
+    if (op[0] == 'G' && op[1] == 'R' && op[2] == 'P') {
+        uint8_t dummy[20];
+        if (slot_subfield(1, sfBlob, 2) >= 0)
+            rollback(SBUF("OrbitChat: GRP Blob"), 40);
+        if (otxn_param(dummy, sizeof(dummy), "TO", 2) != DOESNT_EXIST)
+            rollback(SBUF("OrbitChat: GRP TO"), 41);
+        if (slot_subfield(1, sfHookParameters, 2) < 0 || slot_count(2) != 1)
+            rollback(SBUF("OrbitChat: GRP parameters"), 41);
+
+        uint8_t memos[400];
+        int64_t ml = otxn_field(SBUF(memos), sfMemos);
+        if (ml < 10)
+            rollback(SBUF("OrbitChat: GRP memo required or too large"), 42);
+        if (memos[0] != 0xEA || memos[1] != 0x7C || memos[2] != 3 ||
+            memos[3] != 'O' || memos[4] != 'G' || memos[5] != 'R')
+            rollback(SBUF("OrbitChat: bad GRP memo"), 43);
+        if (memos[6] != 0x7D)
+            rollback(SBUF("OrbitChat: bad GRP memo"), 43);
+
+        int64_t dlen = 0, hdr = 0;
+        if (memos[7] <= 192) {
+            dlen = memos[7];
+            hdr = 8;
+        } else if (memos[7] >= 193 && memos[7] <= 240 && ml >= 11) {
+            dlen = 193 + (memos[7] - 193) * 256 + memos[8];
+            hdr = 9;
+        } else {
+            rollback(SBUF("OrbitChat: bad GRP memo size"), 44);
+        }
+        if (dlen < 60 || dlen > 380 || ml != hdr + dlen + 1 || memos[ml - 1] != 0xE1)
+            rollback(SBUF("OrbitChat: bad GRP memo size"), 44);
+
+        accept(SBUF("OrbitChat: group catalog entry accepted"), 0);
     }
 
     rollback(SBUF("OrbitChat: unknown OP"), 4);
