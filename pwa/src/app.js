@@ -3741,7 +3741,7 @@ async function sendReviewedPayment() {
         ? { MemoType: toHex(utf8('OMP')), MemoData: toHex(utf8(p.memo)) }
         : { MemoType: toHex(utf8('OCX')) } }];
       p.busy = true;
-      const payload = await createXamanPayload(txjson, 'Send XAH from your main wallet');
+      const payload = await createXamanPayload(txjson, 'Send XAH from your main wallet', S.xamanMain);
       p.xamanUrl = payload.next?.always || ('https://xaman.app/sign/' + payload.uuid);
       p.stage = 'xaman';
       p.error = '';
@@ -4797,7 +4797,7 @@ document.addEventListener('click', async e => {
       const createdAt = Date.now();
       const payload = await createXamanPayload({
         TransactionType: 'Payment', Destination: w.address, Amount: String(drops), NetworkID: NETWORK_ID,
-      }, 'Top up your Orbit Chat wallet with ' + xah(drops) + ' XAH on ' + NETWORK_NAME);
+      }, 'Top up your Orbit Chat wallet with ' + xah(drops) + ' XAH on ' + NETWORK_NAME, main);
       if (S.wallet !== w || S.xamanMain !== main) return;
       S.xamanTopup = { chat: w.address, main, uuid: payload.uuid, url: xamanLink(payload), drops, known, createdAt };
       S.xamanTopupChoice = null;
@@ -4817,7 +4817,7 @@ async function requestPendingBinding() {
   const blob = S.xamanPendingBlob;
   if (!wallet) throw new Error('Create the chat wallet first.');
   requireXamanAuth(main);
-  const payload = await createXamanPayload(bindingTxJson(wallet.address, blob), 'Bind this Orbit Chat wallet to your main address');
+  const payload = await createXamanPayload(bindingTxJson(wallet.address, blob), 'Bind this Orbit Chat wallet to your main address', main);
   if (S.xamanPendingWallet !== wallet || S.xamanPendingMain !== main || S.screen !== 'xaman-create') return;
   S.xamanSignUrl = xamanLink(payload);
   savePendingBinding({ main, chat: wallet.address, blob, url: S.xamanSignUrl });
@@ -6078,7 +6078,7 @@ function wireEvents() {
     try {
       if (!savedJwt()) throw new Error('Revoking the binding needs a Xaman signature from the main wallet.');
       requireXamanAuth(S.xamanMain);
-      const payload = await createXamanPayload(revokeTxJson(), 'Revoke the Orbit Chat wallet binding');
+      const payload = await createXamanPayload(revokeTxJson(), 'Revoke the Orbit Chat wallet binding', S.xamanMain);
       S.xamanRevoke = { main: S.xamanMain, url: xamanLink(payload) };
       setStatus('Tap Sign revocation in Xaman to revoke this chat wallet.');
       render();

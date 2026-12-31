@@ -1,21 +1,19 @@
-import { fileURLToPath as _orbitFileURL } from 'node:url';
-const _orbitPath = p => _orbitFileURL(new URL(p, import.meta.url));
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import * as T from '../scripts/testnet.mjs';
-import { checkAppLoader } from '../scripts/validate.mjs';
-import { gzipAsync } from '@gfx/zopfli/dist/index.js';
+import * as T from '/workspace/sector-raid-testnet/lib.mjs';
+import { checkAppLoader } from '/workspace/sector-raid-mainnet/client/validate.mjs';
+import { gzipAsync } from '/workspace/demo-fix/node_modules/@gfx/zopfli/dist/index.js';
 
-const req = createRequire(_orbitPath('../package.json'));
+const req = createRequire('/workspace/sector-raid-testnet/');
 const xrpl = req('xrpl');
 const codec = req('ripple-binary-codec');
 const kp = req('ripple-keypairs');
 
-const WF = _orbitPath('../testnet-wallets.json');
-const D = _orbitPath('./');
+const WF = '/workspace/lex125-msg/mvp/testnet-wallets.json';
+const D = '/workspace/lex125-msg/mvp/pwa/';
 const hex = x => Buffer.from(x).toString('hex').toUpperCase();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -50,7 +48,7 @@ if (changed) fs.writeFileSync(WF, JSON.stringify(wallets, null, 2), { mode: 0o60
 const chunkAddrs = parts.map((_, i) => wallets['pwac' + (i + 1)].address);
 const NP = parts.length;
 
-const loader = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbit Chat</title><style>body{margin:0;background:#060a18;color:#dfe8ff;font:14px system-ui;text-align:center;padding-top:40vh}</style></head><body><p id="s">Orbit Chat · loading from Xahau Testnet ledger…</p><script>(async()=>{let A=${JSON.stringify(chunkAddrs)},S=document.getElementById("s"),D=new TextDecoder,N=0,P=[],G=h=>D.decode(Uint8Array.from(h.match(/../g),x=>parseInt(x,16))).match(/<!--C:([^-]*)-->/)[1],U=()=>S.textContent="Orbit Chat · loading from ledger "+N+"/${NP}…";U();try{P=await new Promise((ok,bad)=>{let o=[],g=0,w=new WebSocket("wss://xahau-test.net"),t=setTimeout(()=>{w.close();bad(1)},12e3);w.onopen=()=>A.forEach((a,i)=>w.send(JSON.stringify({id:i,command:"ledger_entry",app_loader:a,ledger_index:"validated"})));w.onerror=()=>{clearTimeout(t);bad(1)};w.onmessage=e=>{try{let j=JSON.parse(e.data),i=j.id;if(o[i]==null){o[i]=G(j.result.node.AppLoader);N=++g;U()}if(g==${NP}){clearTimeout(t);w.onclose=0;w.close();ok(o)}}catch(x){clearTimeout(t);w.close();bad(x)}};w.onclose=()=>{if(g<${NP}){clearTimeout(t);bad(1)}}})}catch(e){P=[];N=0;U();for(let i=0;i<${NP};i++){let j=await(await fetch("https://xahau-test.net",{method:"POST",body:JSON.stringify({method:"ledger_entry",params:[{app_loader:A[i],ledger_index:"validated"}]})})).json();P[i]=G(j.result.node.AppLoader);N=i+1;U()}}let b=Uint8Array.from(atob(P.join("")),c=>c.charCodeAt(0)),d=[...new Uint8Array(await crypto.subtle.digest("SHA-256",b))].map(x=>x.toString(16).padStart(2,"0")).join("");if(d!="${sha}")throw"hash mismatch";let t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(t);document.close()})().catch(e=>{let s=document.getElementById("s");if(s)s.textContent="Error: "+e})</script></body></html>`;
+const loader = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"><title>Orbit Chat</title><style>body{touch-action:manipulation;margin:0;background:#060a18;color:#dfe8ff;font:14px system-ui;text-align:center;padding-top:40vh}</style></head><body><p id="s">Orbit Chat · loading from Xahau Testnet ledger…</p><script>(async()=>{let A=${JSON.stringify(chunkAddrs)},S=document.getElementById("s"),D=new TextDecoder,N=0,P=[],G=h=>D.decode(Uint8Array.from(h.match(/../g),x=>parseInt(x,16))).match(/<!--C:([^-]*)-->/)[1],U=()=>S.textContent="Orbit Chat · loading from ledger "+N+"/${NP}…";U();try{P=await new Promise((ok,bad)=>{let o=[],g=0,w=new WebSocket("wss://xahau-test.net"),t=setTimeout(()=>{w.close();bad(1)},12e3);w.onopen=()=>A.forEach((a,i)=>w.send(JSON.stringify({id:i,command:"ledger_entry",app_loader:a,ledger_index:"validated"})));w.onerror=()=>{clearTimeout(t);bad(1)};w.onmessage=e=>{try{let j=JSON.parse(e.data),i=j.id;if(o[i]==null){o[i]=G(j.result.node.AppLoader);N=++g;U()}if(g==${NP}){clearTimeout(t);w.onclose=0;w.close();ok(o)}}catch(x){clearTimeout(t);w.close();bad(x)}};w.onclose=()=>{if(g<${NP}){clearTimeout(t);bad(1)}}})}catch(e){P=[];N=0;U();for(let i=0;i<${NP};i++){let j=await(await fetch("https://xahau-test.net",{method:"POST",body:JSON.stringify({method:"ledger_entry",params:[{app_loader:A[i],ledger_index:"validated"}]})})).json();P[i]=G(j.result.node.AppLoader);N=i+1;U()}}let b=Uint8Array.from(atob(P.join("")),c=>c.charCodeAt(0)),d=[...new Uint8Array(await crypto.subtle.digest("SHA-256",b))].map(x=>x.toString(16).padStart(2,"0")).join("");if(d!="${sha}")throw"hash mismatch";let t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(t);document.close()})().catch(e=>{let s=document.getElementById("s");if(s)s.textContent="Error: "+e})</script></body></html>`;
 
 assert.equal(checkAppLoader(loader), 'ok', 'loader checkAppLoader failed');
 for (const p of parts) assert.equal(checkAppLoader(p), 'ok', 'chunk checkAppLoader failed');

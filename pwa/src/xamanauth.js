@@ -130,15 +130,18 @@ export async function finishXamanSignIn() {
   return rec;
 }
 
-export async function createXamanPayload(txjson, instruction) {
+export async function createXamanPayload(txjson, instruction, main) {
   const jwt = savedJwt();
   if (!jwt) throw new Error('Sign in with Xaman first.');
+  const signer = main === undefined ? jwt.account : main;
+  if (!signer || signer !== jwt.account) throw new Error('Sign in with Xaman again using the linked main wallet.');
   const res = await fetch('https://xumm.app/api/v1/jwt/payload', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + jwt.jwt },
     body: JSON.stringify({
-      txjson: { ...txjson, Account: jwt.account, NetworkID: NETWORK_ID },
-      options: { force_network: XAMAN_NETWORK, submit: true },
+      txjson: { ...txjson, Account: signer, NetworkID: NETWORK_ID },
+      // https://xumm.readme.io/reference/post-payload — supported by jwt/payload as well.
+      options: { force_network: XAMAN_NETWORK, submit: true, signers: [signer] },
       custom_meta: { instruction: instruction || 'Orbit Chat' },
     }),
   });

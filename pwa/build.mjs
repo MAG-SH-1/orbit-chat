@@ -44,6 +44,7 @@ let bundle = res.outputFiles[0].text
 
 const css = `*{box-sizing:border-box;margin:0;padding:0}
 html,body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#dfe8ff;background:#02040a;min-height:100vh}
+body{touch-action:manipulation}
 svg{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 svg.qr{width:168px;height:168px;stroke:none;border-radius:10px;background:#fff;display:block;margin:8px auto}
 button,input,a{font:inherit;color:inherit}
@@ -86,10 +87,10 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .hint{font-size:11.5px;color:#8a98bb;text-align:center;margin-top:6px}
 .or{display:flex;align-items:center;gap:12px;color:#7180a5;font-size:11px;margin:11px 0;text-transform:uppercase;letter-spacing:1px}
 .or:before,.or:after{content:"";height:1px;background:#23345f;flex:1}
-.input{width:100%;border:1px solid #2c3e6b;background:#060c20dd;border-radius:11px;padding:0 12px;height:44px;color:#e8efff;font-size:13px;outline:none}
+.input{width:100%;border:1px solid #2c3e6b;background:#060c20dd;border-radius:11px;padding:0 12px;height:44px;color:#e8efff;font-size:16px;outline:none}
 .input:focus{border-color:#5b8cff}
 .searchbox{display:flex;align-items:center;gap:8px;border:1px solid #2c3e6b;background:#060c20dd;border-radius:11px;padding:0 12px;height:42px;color:#8595b9}
-.searchbox input{border:0;background:none;flex:1;color:#e8efff;font-size:13px;outline:none}
+.searchbox input{border:0;background:none;flex:1;color:#e8efff;font-size:16px;outline:none}
 .pill{display:inline-flex;align-items:center;gap:5px;border:1px solid #2fd28a;background:#0f2a1e;color:#5ff0a8;font-size:11px;padding:5px 10px;border-radius:20px}
 .warn{background:#302414;border-color:#b88a38;color:#ffd166}
 .save{display:flex;gap:10px;align-items:center;justify-content:space-between;background:#0b1430dd;border:1px solid #23345f;border-radius:13px;padding:10px 12px}
@@ -269,11 +270,12 @@ h3{font-size:17px;font-weight:600;color:#fff}
 #mention-menu .mention-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mention-menu .mono{flex:none;font-size:11px}
 #payment-dialog .action-spinner{margin-right:6px}
+html body input,html body textarea,html body select{font-size:16px!important}
 `;
 
 bundle = (await minify(bundle, { compress: { passes: 3 }, mangle: true, format: { comments: false } })).code;
 const appVersion = (await import('node:crypto')).createHash('sha256').update(bundle).update(css).digest('hex').slice(0, 16);
-const html = '<!doctype html><html lang="en"><head><meta name="orbit-version" content="' + appVersion + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · '+(mainnet ? 'Xahau Mainnet':'Xahau Testnet')+'</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
+const html = '<!doctype html><html lang="en"><head><meta name="orbit-version" content="' + appVersion + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"><meta name="theme-color" content="#060a18"><title>Orbit Chat · '+(mainnet ? 'Xahau Mainnet':'Xahau Testnet')+'</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
 
 const outputDir = mainnet ? '/workspace/lex125-msg/mvp/pwa/mainnet/' : '/workspace/lex125-msg/mvp/pwa/';
 fs.mkdirSync(outputDir, { recursive: true });
