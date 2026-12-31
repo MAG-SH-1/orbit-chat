@@ -58,7 +58,7 @@ Login and polling
 Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman**. This uses the OAuth 2.0 authorization-code flow with PKCE (S256) and returns to https://orbitchat.cloud/. The browser contains only the public XAMAN_API_KEY from pwa/src/xamanauth.js; the Xaman API secret is never included. Creating or importing a wallet key remains available as an alternative. On other hosts, selecting Sign in with Xaman opens orbitchat.cloud.
 
 1. The main Xahau address returned by Xaman identifies the user. Orbit Chat never receives the main wallet's key.
-2. On first use, the user chooses a password of at least eight characters. The browser creates a separate chat wallet and encrypts its key with scrypt and AES-256-GCM. The pending encrypted wallet is saved locally before Orbit Chat shows the **Sign binding in Xaman** link and QR code.
+2. On first use, the user chooses a password of at least eight characters. The browser creates a separate chat wallet and encrypts its key with scrypt and AES-256-GCM. The pending encrypted wallet is saved locally before Orbit Chat shows the **Confirm link in Xaman** link and QR code.
 3. The user signs one AccountSet transaction from the main address. Its OCB memo contains the chat-wallet address and the encrypted key. Once the matching binding is validated on the ledger, Orbit Chat continues automatically.
 4. The user funds the chat wallet and publishes its encryption keys. Messages are then signed by the chat wallet without Xaman prompts.
 5. On another device, the user signs in with the same Xaman account and enters the chat-wallet password to decrypt the latest binding locally.
@@ -246,7 +246,9 @@ Payments, destination tags, payment memos, and tips are public on Xahau. If the 
 
 ### Payment notices
 
-Every successful native XAH payment received by the user appears as a system message, whether it is an Orbit Chat transfer, a tip, or a transfer from another wallet. The recipient sees **💸 You received X XAH from …**, the time, and a link to the transaction on the Xahau testnet explorer. For a tip, the notice also identifies the original message when it is available. The sender sees **💸 You sent X XAH to …** if a direct chat with the recipient exists.
+Every successful native XAH payment received by the user appears as a system message, whether it is an Orbit Chat transfer, a tip, or a transfer from another wallet. The recipient sees **💸 You received X XAH from …**, the time, and a link to the transaction on [XahauWin Testnet](https://testnet.xahauwin.com/). Explorer links use https://testnet.xahauwin.com/ on testnet and https://xahauwin.com/ on mainnet. For a tip, the notice also identifies the original message when it is available. The sender sees **💸 You sent X XAH to …** if a direct chat with the recipient exists.
+
+Payments from or to a linked user's main address appear in that user's chat-wallet conversation. Transfers between your own main wallet and your chat wallet appear only in **Wallet history** on the **Wallet** screen, including top-ups such as **⬆ Top-up 1.5 XAH from your main wallet**. They do not create a chat or count as unread.
 
 Incoming payments appear in chronological order in the direct chat with the sender and count as unread. If there is no direct chat, Orbit Chat creates one containing the payment notice; replying there starts a normal encrypted conversation. A new incoming payment also brings back a hidden or deleted chat. An outgoing payment alone does not create a conversation.
 

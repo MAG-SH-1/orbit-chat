@@ -1,5 +1,5 @@
 import {
-  APP_ACCOUNT, RPC_WS, generateWallet, walletFromSeed, isValidAddress,
+  APP_ACCOUNT, NETWORK_ID, RPC_WS, generateWallet, walletFromSeed, isValidAddress,
   decodeAddress, encodeAddress, utf8, fromUtf8, toHex, fromHex, toB64, fromB64,
   bytesEq, rpc, submitInvoke, BLACKHOLE_ADDR, prepareXahPayment, submitXahPayment, checkXahPayment
 } from './xahau.js';
@@ -710,6 +710,8 @@ function wirePeerLinks(scope) {
       S.screen = 'chat';
       S.statusMsg = '';
       S.errorMsg = '';
+      const opened = start || el.getAttribute('data-open-peer');
+      if (opened && opened !== addr) markRead(opened);
       markRead(addr);
       render();
     };
@@ -946,12 +948,59 @@ function ledgerPayment(entry) {
   }
   return p;
 }
+function explorerUrl(kind, value, network = NETWORK_ID) {
+  const base = Number(network) === 21337 ? 'https://xahauwin.com' :
+    Number(network) === 21338 ? 'https://testnet.xahauwin.com' : '';
+  return base ? base + '/' + kind + '/' + encodeURIComponent(value) : '';
+}
+
+function isOwnTopup(p) {
+  return !!S.xamanMain && !!S.wallet && p.from === S.xamanMain && p.to === S.wallet.address;
+}
+function isOwnWalletTransfer(p) {
+  return isOwnTopup(p) || (!!S.xamanMain && !!S.wallet && p.from === S.wallet.address && p.to === S.xamanMain);
+}
+function paymentConversation(addr) {
+  const id = identityCache.get(addr);
+  if (id?.verified && id.chat) return id.chat;
+  return addr;
+}
+function laterPos(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return beforePos(a, b) >= 0 ? a : b;
+}
+function walletHistoryHtml() {
+  if (!S.xamanMain || !S.wallet) return '';
+  const rows = (S.historyCache?.payments || []).filter(isOwnWalletTransfer)
+    .sort((a, b) => beforePos([b.ledger || 0, b.index || 0], [a.ledger || 0, a.index || 0]));
+  const lines = rows.map(p => {
+    const text = isOwnTopup(p) ? '⬆ Top-up ' + xah(p.drops) + ' XAH from your main wallet' :
+      '⬇ Withdrawal ' + xah(p.drops) + ' XAH to your main wallet';
+    const date = new Date(((p.date || 0) + RIPPLE_EPOCH) * 1000);
+    return '<div class="wallet-history-line" data-wallet-transfer="' + esc(p.txHash) + '" style="padding:8px 0;border-top:1px solid #26365e">' +
+      '<div>' + esc(text) + '</div><div class="small muted"><time title="' + esc(date.toLocaleString()) + '">' +
+      esc(date.toLocaleString()) + '</time> · <a href="' + esc(explorerUrl('tx', p.txHash)) +
+      '" target="_blank" rel="noopener noreferrer">View transaction</a></div></div>';
+  }).join('');
+  return '<div class="card" id="wallet-history" data-live="wallet-history" style="margin-top:12px"><h3>Wallet history</h3>' +
+    (lines || '<div class="small muted">No transfers between your main wallet and chat wallet yet.</div>') + '</div>';
+}
+
 function paymentNotices() {
   if (!S.wallet) return [];
   const all = S.historyCache?.payments || [];
   if (!all.length) return [];
   const pending = new Set((S.pendingGroups || []).map(p => p.addr));
-  const visible = all.filter(p => !S.groups[p.peerAddr] && !pending.has(p.peerAddr) && !PUBLISHING_ACCOUNTS.includes(p.peerAddr));
+  const visible = all.filter(p => {
+    if (isOwnWalletTransfer(p)) return false;
+    if (S.groups[p.peerAddr] || pending.has(p.peerAddr) || PUBLISHING_ACCOUNTS.includes(p.peerAddr)) return false;
+    const deleted = S.deletedChats?.[p.peerAddr];
+    return !deleted || beforePos([p.ledger || 0, p.index || 0], deleted) > 0;
+  }).map(p => {
+    const peer = paymentConversation(p.peerAddr);
+    return peer === p.peerAddr ? p : { ...p, peerAddr: peer, originalPeerAddr: p.peerAddr };
+  });
   if (!visible.some(p => p.out)) return visible;
   // Outgoing payments never create or restore a conversation by themselves.
   const base = new Map();
@@ -984,8 +1033,8 @@ function paymentNoticeHtml(p) {
   const date = p.date ? new Date((p.date + RIPPLE_EPOCH) * 1000) : new Date();
   return '<div class="payment-notice" data-payment-notice="' + esc(p.txHash) + '"><div>' + esc(paymentText(p)) +
     '</div>' + tip + '<div class="payment-notice-meta"><time datetime="' + date.toISOString() + '" title="' +
-    esc(date.toLocaleString()) + '">' + fmtTime(p.date) + '</time><a href="https://test.bithomp.com/explorer/' +
-    esc(p.txHash) + '" target="_blank" rel="noopener noreferrer">View transaction</a></div></div>';
+    esc(date.toLocaleString()) + '">' + fmtTime(p.date) + '</time><a href="' + esc(explorerUrl('tx', p.txHash)) + 
+    '" target="_blank" rel="noopener noreferrer">View transaction</a></div></div>';
 }
 
 let keyRequestBusy = false;
@@ -1463,7 +1512,8 @@ function unreadCount(addr) {
   for (const m of timelineMessages()) {
     if (m.peerAddr !== addr || m.out) continue;
     if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from) || isPollControl(m))) continue;
-    if (beforePos([m.ledger || 0, m.index || 0], mark) > 0) n++;
+    const read = m.originalPeerAddr ? laterPos(mark, S.readMarkers[m.originalPeerAddr]) : mark;
+    if (beforePos([m.ledger || 0, m.index || 0], read) > 0) n++;
   }
   return n;
 }
@@ -3658,8 +3708,8 @@ async function checkPendingPayment() {
   finally { p.busy = false; render(); }
 }
 function paymentExplorer(h) {
-  return '<div class="pay-hash"><div class="muted">Transaction hash</div><a href="https://test.bithomp.com/explorer/' +
-    esc(h) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(h) + '</a></div>';
+  return '<div class="pay-hash"><div class="muted">Transaction hash</div><a href="' + esc(explorerUrl('tx', h)) + 
+    '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(h) + '</a></div>';
 }
 function renderPayment() {
   const p = S.payment;
@@ -4541,7 +4591,7 @@ function xamanSetupHtml(banner) {
     return '<div class="content"><div class="brand">Orbit Chat</div><div class="sub">Xahau Testnet · Link a chat wallet</div>' + banner +
       '<div class="card"><div class="row"><span class="k">Main address</span><span class="mono">' + esc(shortAddr(main)) + '</span></div></div>' +
       (S.xamanSignUrl
-        ? '<a class="btn xaman" id="xaman-bind-link" style="margin-top:10px;text-align:center;text-decoration:none" target="_blank" rel="noopener" href="' + esc(S.xamanSignUrl) + '">Sign binding in Xaman</a>' +
+        ? '<a class="btn xaman" id="xaman-bind-link" style="margin-top:10px;text-align:center;text-decoration:none" target="_blank" rel="noopener" href="' + esc(S.xamanSignUrl) + '">' + ((document.documentElement.lang || 'en').toLowerCase().startsWith('ru') ? 'Подтвердить привязку в Xaman' : 'Confirm link in Xaman') + '</a>' +
           '<div id="xaman-bind-qr">' + qrSvg(S.xamanSignUrl, 168) + '</div>' +
           '<p class="small muted center">After you sign, return here. Orbit Chat continues automatically when the binding is validated.</p>'
         : '<p class="small muted" style="margin:10px 0">' + (S.xamanCreating ? 'Preparing the binding in Xaman…' : 'The signing request is not available.') + '</p>' +
@@ -5215,7 +5265,7 @@ function renderInner(background = false) {
       (S.xamanMain ? '<button type="button" class="btn secondary" id="btn-activate-logout" style="margin-top:14px">Switch wallet</button>' : '') +
       '<div class="hint">or send 1.5 XAH manually to the address above</div>' +
       '<div class="spacer"></div>' +
-      '<div class="save"><div class="txt">Save your key before adding funds.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
+      (S.xamanMain ? '<div class="save"><div class="txt">🔐 Protected by password + Xaman</div></div>' : ('<div class="save"><div class="txt">Save your key before adding funds.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
       '<p class="note" style="margin-top:10px">Chats open automatically when your payment is confirmed on Xahau.</p>' +
       '</div>';
   } else if (S.screen === 'register') {
@@ -5232,7 +5282,7 @@ function renderInner(background = false) {
       '<p class="small muted" style="margin:8px 0 16px">Anyone can see this nickname. Up to 24 bytes: A–Z, 0–9, spaces, _ or -. Nicknames are not unique; the last two characters of your address are added.</p>' +
       '<button class="btn" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Register') + '</button>' +
       '</form><div class="spacer"></div>' +
-      '<div class="save" style="margin-top:14px"><div class="txt">Save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
+      (S.xamanMain ? '<div class="save" style="margin-top:14px"><div class="txt">🔐 Protected by password + Xaman</div></div>' : ('<div class="save" style="margin-top:14px"><div class="txt">Save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
       '</div>';
   } else if (S.screen === 'chats') {
     const convos = getConversationList();
@@ -5240,7 +5290,7 @@ function renderInner(background = false) {
       '<div class="top"><div class="top-title"><div class="brand" style="text-align:left;margin:0">Orbit Chat</div><div class="sub" style="text-align:left">Xahau Testnet · ' + (S.keyRegistered ? 'Encrypted ✓' : 'Registering keys…') + '</div></div>' +
       '<div class="top-btns"><button class="btn newchat-btn" id="btn-new-chat">+ Chat</button><button class="btn secondary newchat-btn" id="btn-new-group">+ Group</button></div></div>' +
       '<div class="me"><div data-live="me"><div class="mono">' + esc(publicName(S.wallet.address, shortAddr(S.wallet.address))) + '</div><div class="muted" style="font-size:10.5px;margin-top:3px">Balance ' + fmtXah(S.balanceDrops) + ' XAH</div></div>' +
-      '<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
+      (S.xamanMain ? '<span class="small" style="color:#86efac">🔐 Protected by password + Xaman</span>' : ('<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button>')) + '</div>' +
       banner +
       '<div class="searchbox">' + ic('search') + '<input id="inp-search" placeholder="Search nickname or wallet address" autocomplete="off" value="' + esc(S.search) + '"></div>' +
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
@@ -5255,7 +5305,7 @@ function renderInner(background = false) {
       '<div class="top"><div class="brand" style="text-align:left;margin:0">Wallet & Settings</div><button class="help-link" id="btn-help">How it works</button></div>' +
       '<div class="sub" style="text-align:left">Xahau Testnet · NetworkID 21338</div>' +
       '<div class="card" data-live="wallet" style="margin-top:14px">' +
-        '<div class="row"><span class="k">Address</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(S.xamanMain || S.wallet.address)) + (S.xamanMain ? verifiedBadge(S.wallet.address) : '') + '</span></div>' +
+        '<div class="row"><span class="k">Address</span><span class="mono" style="font-size:10.5px">' + '<a href="' + esc(explorerUrl('account', S.xamanMain || S.wallet.address)) + '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + esc(shortAddr(S.xamanMain || S.wallet.address)) + '</a>' + (S.xamanMain ? verifiedBadge(S.wallet.address) : '') + '</span></div>' +
         '<div class="row"><span class="k">Balance</span><span class="mono">' + fmtXah(S.balanceDrops) + ' XAH</span></div>' +
         '<div class="row"><span class="k">Account reserve</span><span class="mono">1.0000 XAH</span></div>' +
         '<div class="row"><span class="k">Key status</span><span class="mono">' + (S.keyRegistered ? 'Registered ✓' : 'Pending') + '</span></div>' +
@@ -5264,7 +5314,7 @@ function renderInner(background = false) {
         '<div class="row"><span class="k">AEAD</span><span class="mono">XChaCha20-Poly1305</span></div>' +
       '</div>' +
       '<button type="button" class="btn" id="btn-wallet-send" data-pay-open="" style="margin-top:12px">' + (S.pendingPayment ? 'Check pending payment' : 'Send XAH') + '</button>' +
-      (S.xamanMain ? xamanWalletHtml() : '') +
+      (S.xamanMain ? xamanWalletHtml() + walletHistoryHtml() : '') +
       '<form id="nick-form" class="card" style="margin-top:12px">' +
       '<label class="label-field" for="wallet-nick" style="margin-top:0">Public nickname (optional)</label>' +
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
@@ -5283,7 +5333,7 @@ function renderInner(background = false) {
       '<p class="small muted" style="margin-top:8px">Moves all sent and received messages on this device, plus encryption state and hidden chats, in a file only your wallet key can open.</p>' +
       '<p class="small muted">After exporting, stop chatting on this device and import the latest file on the new one. Using the same chats on two devices can break decryption.</p>' +
       '</div>' +
-      '<button class="btn key" id="btn-key-modal" style="margin-top:14px">' + ic('key') + 'Key (save it!)</button>' +
+      (S.xamanMain ? '<div>🔐 Protected by password + Xaman</div>' : ('<button class="btn key" id="btn-key-modal" style="margin-top:14px">' + ic('key') + 'Key (save it!)</button>')) +
       '<div class="spacer"></div>' +
       '<p class="note">App Hook: ' + esc(APP_ACCOUNT) + '<br>Double Ratchet state is kept in IndexedDB on this device for forward secrecy.</p>' +
       '</div>' + renderNav('wallet');
@@ -5318,7 +5368,8 @@ function renderInner(background = false) {
       (S.wallet && S.keyRegistered ? renderNav('wallet') : '');
   } else if (S.screen === 'chat') {
     const peer = S.activePeer;
-    const msgs = timelineMessages().filter(m => m.peerAddr === peer)
+    const msgs = timelineMessages().filter(m => m.peerAddr === peer ||
+      (m.payment && paymentConversation(m.peerAddr) === paymentConversation(peer)))
       .sort((a, b) => beforePos([a.ledger || 0, a.index || 0], [b.ledger || 0, b.index || 0]) || (a.date - b.date));
     const sess = S.sessions[peer];
     body = '<div class="chathead">' +
