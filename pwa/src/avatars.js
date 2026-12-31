@@ -108,7 +108,12 @@ async function resolveNft(uri) {
       }
       let image = data?.image ?? data?.image_url ?? data?.imageUrl ?? '';
       if (image && typeof image === 'object') image = image.url || '';
-      const resolved = typeof image === 'string' ? await firstImage(candidates(image, url.startsWith('data:') ? '' : (r.url || url))) : '';
+        const base = url.startsWith('data:') ? '' : (r.url || url);
+      const urls = [
+        ...(typeof data?.thumbnail === 'string' ? candidates(data.thumbnail, base) : []),
+        ...(typeof image === 'string' ? candidates(image, base) : []),
+      ];
+      const resolved = await firstImage([...new Set(urls)]);
       return { image: resolved, name: typeof data?.name === 'string' ? data.name.slice(0, 80) : '' };
     } catch {
       // Some image hosts allow images but do not allow cross-origin metadata requests.
@@ -120,7 +125,14 @@ async function resolveNft(uri) {
 
 export function nftImage(token) {
   const uri = decodeTokenUri(token);
-  if (!metadata.has(uri)) metadata.set(uri, resolveNft(uri).catch(() => ({ image: '', name: '' })));
+  if (!metadata.has(uri)) {
+    const pending = resolveNft(uri).catch(() => ({ image: '', name: '' })).then(result => {
+      // Retry temporary failures on the next refresh.
+      if (!result.image && metadata.get(uri) === pending) metadata.delete(uri);
+      return result;
+    });
+    metadata.set(uri, pending);
+  }
   return metadata.get(uri);
 }
 
@@ -240,30 +252,58 @@ export function gravatarHash(email) {
 }
 
 const groupCache = new Map();
+export function refreshAvatars(addresses = null) {
+  for (const [addr, entry] of cache) {
+    if (entry.fixed || (addresses && !addresses.includes(addr))) continue;
+    // Keep the displayed image until its replacement has been resolved.
+    const next = { addr, fixed: false, reg: null, value: entry.value };
+    cache.set(addr, next);
+    resolveAvatar(next).then(value => {
+      if (cache.get(addr) !== next) return;
+      const changed = JSON.stringify(entry.value) !== JSON.stringify(value);
+      next.value = value;
+      if (changed) for (const el of document.querySelectorAll('[data-avatar]')) {
+        if (el.getAttribute('data-avatar') === addr) {
+          el.innerHTML = inner(addr, value);
+          el.setAttribute('data-avatar-kind', value.kind);
+        }
+      }
+    }).catch(() => {});
+  }
+  for (const [id, entry] of groupCache) {
+    if (!entry.pending && (!addresses || addresses.includes(id.split(':')[0]))) entry.time = 0;
+  }
+}
 export function groupAvatarHtml(addr, avatar = null) {
   if (!isValidAddress(addr)) return '<div class="avatar"></div>';
   const id = addr + ':' + JSON.stringify(avatar || null);
   let entry = groupCache.get(id);
-  if (avatar && (!entry || Date.now() - entry.time > 60000)) {
-    entry = { value: entry?.value || null, time: Date.now() };
+  if (avatar && (!entry || (!entry.pending && Date.now() - entry.time > (entry.value?.url ? 60000 : 10000)))) {
+    entry = { value: entry?.value || null, time: Date.now(), pending: true };
     groupCache.set(id, entry);
     const current = entry;
     setTimeout(async () => {
       let value = { kind: 'identicon', url: '' };
+      let temporary = false;
       try {
         if (avatar.t === 'nft') {
           const token = await ownedToken(avatar.o, avatar.id);
           if (token) {
             const { image } = await nftImage(token);
             if (image) value = { kind: 'nft', url: image };
+            else temporary = true;
           }
         } else if (avatar.t === 'gravatar') {
           const url = 'https://www.gravatar.com/avatar/' + avatar.h.toLowerCase() + '?d=404';
           if (await loadImage(url)) value = { kind: 'gravatar', url };
+          else temporary = true;
         }
-      } catch {}
+      } catch { temporary = true; }
       if (groupCache.get(id) !== current) return;
+      if (temporary && current.value?.url) value = current.value;
       current.value = value;
+      current.pending = false;
+      current.time = Date.now();
       for (const el of document.querySelectorAll('[data-group-avatar]')) {
         if (el.getAttribute('data-group-avatar') === id) {
           el.innerHTML = inner(addr, value);

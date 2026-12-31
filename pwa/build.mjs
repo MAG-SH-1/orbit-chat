@@ -92,6 +92,14 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .section{display:flex;justify-content:space-between;align-items:center;font-size:11px;letter-spacing:1.3px;text-transform:uppercase;color:#8fb4ff;margin:14px 0 8px;font-weight:600}
 .section .link{letter-spacing:0;text-transform:none;color:#8fb4ff;font-weight:500;cursor:pointer}
 .chat{display:flex;align-items:center;gap:11px;padding:11px;background:#0b1430cc;border:1px solid #23345f;border-radius:14px;margin-bottom:8px;cursor:pointer}
+#chat-pin-menu{position:fixed;z-index:9000;min-width:140px;padding:5px;border:1px solid #638fff;border-radius:10px;background:#0d1838;box-shadow:0 4px 16px #0008}
+#chat-pin-menu button{display:block;width:100%;min-height:40px;padding:8px 14px;border:0;border-radius:6px;background:transparent;color:#dfe8ff;text-align:left;font-size:14px;cursor:pointer}
+#chat-pin-menu button:hover,#chat-pin-menu button:focus-visible{background:#3155aa}
+.chat .pin-chat{min-width:34px;width:34px;padding:4px;opacity:.65}
+.chat .pin-chat[aria-pressed=true]{opacity:1;background:#3155aa55;border-color:#638fff}
+.chat .pin-marker{flex:none}
+#conversation-results .chat{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+@media(max-width:360px){#conversation-results .chat{gap:6px;padding:8px}}
 .chatbody{min-width:0;flex:1}.line{display:flex;align-items:center;gap:5px}
 .name{font-size:14px;font-weight:600;color:#edf2ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lock{width:13px;height:13px;color:#8fb4ff}
@@ -186,11 +194,22 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .pay-buttons{display:flex;gap:8px;margin-top:16px}.pay-buttons .btn{flex:1;width:auto}
 .pay-hash{margin-top:12px;font-size:12px;overflow-wrap:anywhere}
 .pay-match{display:flex;flex-direction:column;align-items:flex-start;width:100%;padding:9px;margin-top:4px;background:#111d3e;border:1px solid #293d6b;border-radius:8px;text-align:left;overflow-wrap:anywhere}
+.payment-notice{align-self:center;max-width:92%;padding:9px 12px;margin:4px 0;border:1px solid #36518c;border-radius:12px;background:#101d3d;color:#f2d58c;font-size:13px;line-height:1.4;text-align:center;overflow-wrap:anywhere}
+.payment-notice-meta{display:flex;justify-content:center;gap:10px;margin-top:5px;font-size:11px;color:#8493b8}
+.payment-notice-meta a{color:#a5c0ff}
+.chathead>[data-live=chat-peer]{flex:1;overflow-wrap:anywhere}
+.chathead:has(>.hide-chat[data-pay-open]){flex-wrap:wrap;gap:6px 8px}
+.chathead:has(>.hide-chat[data-pay-open])>[data-live=chat-peer]{flex:1 1 calc(100% - 110px)}
+.chathead:has(>.hide-chat[data-pay-open])>.hide-chat{flex:1 1 auto;min-height:32px;padding:4px 6px}
+.copy-address{display:inline-flex;align-items:center;gap:4px;max-width:100%;vertical-align:middle;cursor:pointer;border-radius:4px}
+.copy-address svg{flex:none;width:13px;height:13px;color:#a5c0ff}
+.copy-address:hover,.copy-address:focus-visible{color:#fff;text-decoration:underline}
 #payment-dialog .action-spinner{margin-right:6px}
 `;
 
 bundle = (await minify(bundle, { compress: { passes: 3 }, mangle: true, format: { comments: false } })).code;
-const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · Xahau Testnet</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
+const appVersion = (await import('node:crypto')).createHash('sha256').update(bundle).update(css).digest('hex').slice(0, 16);
+const html = '<!doctype html><html lang="en"><head><meta name="orbit-version" content="' + appVersion + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · Xahau Testnet</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
 
 fs.writeFileSync('/workspace/lex125-msg/mvp/pwa/index.html', html);
 const gz = zlib.gzipSync(Buffer.from(html), { level: 9 });

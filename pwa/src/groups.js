@@ -116,8 +116,13 @@ export function recoverCreatedGroupsFromOwn(wallet, ownEntries, groups) {
         epoch: info.e, keys: {}, admins: [wallet.address], members: [wallet.address],
         muted: false, hidden: false, left: false, lastLedger: -1, requests: [], dismissedReq: [],
       };
-      if (!g.keys[info.e]) { g.keys[info.e] = info.k; changed = true; }
-      if (info.e > (g.epoch || 0)) { g.epoch = info.e; changed = true; }
+      g.keys = g.keys || {};
+      if (!g.keys[info.e]) {
+        g.keys[info.e] = info.k;
+        g.lastLedger = -1;
+        changed = true;
+      }
+      if (info.e > (g.epoch || 0)) { g.epoch = info.e; g.lastLedger = -1; changed = true; }
       if (!groups[info.g]) { groups[info.g] = g; changed = true; }
     } catch {}
   }
@@ -441,15 +446,49 @@ function rotationBlob(tx) {
 const sameList = (a = [], b = []) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 const validList = a => Array.isArray(a) && a.every(x => isValidAddress(x)) && new Set(a).size === a.length;
 
-export function receiveGroupKey(grp, from, ctrl) {
+export function isGroupMember(grp, user) {
+  return !!grp && !grp.closed && !!user && !isGroupBanned(grp, user) &&
+    [...(grp.admins || []), ...(grp.mods || []), ...(grp.members || [])].includes(user);
+}
+const candidateId = c => JSON.stringify([c.from, c.e, c.k]);
+const sameCandidate = (c, from, e, k) => c.from === from && c.e === e && c.k === k;
+
+export function receiveGroupKey(grp, from, ctrl, at = null) {
   const candidates = grp.keyCandidates || [];
-  if (candidates.some(c => c.from === from && c.e === ctrl.e && c.k === ctrl.k)) return false;
+  const existing = candidates.find(c => sameCandidate(c, from, ctrl.e, ctrl.k));
+  if (existing) {
+    if (!existing.dm && !existing.ledgerCopy) {
+      existing.dm = true;
+      if (at) existing.at = at;
+      if (ctrl.r) existing.response = true;
+      return true;
+    }
+    if (existing.dm && !existing.at && at) {
+      existing.at = at;
+      return true;
+    }
+    return false;
+  }
   if (grp.keys?.[ctrl.e] === ctrl.k && grp.stateEpoch >= ctrl.e) return false;
-  grp.keyCandidates = [...candidates, { from, e: ctrl.e, k: ctrl.k }];
+  grp.keyCandidates = [...candidates, { from, e: ctrl.e, k: ctrl.k, dm: true,
+    ...(at ? { at } : {}), ...(ctrl.r ? { response: true } : {}) }];
   grp.lastLedger = -1;
   return true;
 }
-function decodeState(tx, grp, recovery = []) {
+function keyDeliveryAllowed(grp, c, departures) {
+  if (isGroupBanned(grp, c.from)) return false;
+  const departure = departures?.get(c.e);
+  if (!c.response && departure && departure.from === c.from &&
+      (!c.at || beforePos(departure.at, c.at) <= 0)) return true;
+  if (!groupRole(grp, c.from)) return false;
+  if (c.at) {
+    let role = null;
+    for (const t of grp.roleTimeline || []) if (beforePos(t[0], c.at) <= 0) role = t;
+    if (!role || !(role[1].includes(c.from) || role[2].includes(c.from))) return false;
+  }
+  return true;
+}
+function decodeState(tx, grp, recovery = [], context = null) {
   const st = readGroupState(tx);
   if (!st || st.v !== 1 || !Number.isInteger(st.e) || st.e < 1 || st.closed === true) return null;
   const pk = signerMatches(tx);
@@ -462,8 +501,20 @@ function decodeState(tx, grp, recovery = []) {
     if (!verifyGroupPayload(pk, grp.addr, st.e, st.ct, st.sig)) return null;
     const keys = [];
     if (grp.keys?.[st.e]) keys.push({ k: grp.keys[st.e], existing: true });
-    for (const c of grp.keyCandidates || []) if (c.e === st.e && c.from === tx.Account) keys.push(c);
-    for (const c of recovery) keys.push(c);
+    // A delivered key is usable only if its sender held the role when sending and still holds it.
+    for (const c of grp.keyCandidates || []) {
+      if (c.e !== st.e) continue;
+      if (c.dm) {
+        if (context?.provisional || c.ledgerCopy) keys.push(c);
+        else if (context?.policy) {
+          if (context.policy.has(candidateId(c))) keys.push(c);
+        } else if (!c.rejected && keyDeliveryAllowed(grp, c, context?.departures)) keys.push(c);
+      } else if (!isGroupBanned(grp, c.from) || c.ledgerCopy) {
+        // Recovery copies written with the signed group state itself.
+        if (c.ledgerCopy || c.from === tx.Account || groupRole(grp, c.from)) keys.push(c);
+      }
+    }
+    for (const c of recovery) if (c.e === undefined || c.e === st.e) keys.push(c);
     for (const c of keys) {
       try {
         data = openGroupState(fromB64(c.k), grp.addr, st.e, st.iv, st.ct);
@@ -642,13 +693,14 @@ export async function sendJoinRequest(wallet, groupAddr, adminXPub, noteText) {
   });
 }
 
-export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailableSet = new Set()) {
+async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableSet = new Set(), context = null) {
   // Rebuild once for groups saved by earlier versions.
-  if (grp.rolesVersion !== 2) {
+  if (grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2) {
     grp.lastLedger = -1;
   }
   const full = !(grp.lastLedger >= 0);
-  const entries = await history(grp.addr, { forward: true, min: full ? -1 : grp.lastLedger });
+  const entries = context?.entries || await history(grp.addr, { forward: true, min: full ? -1 : grp.lastLedger });
+  if (context) context.entries = entries;
   let maxLedger = full ? -1 : grp.lastLedger;
   let stateChanged = false;
   let newMsgs = 0;
@@ -698,6 +750,18 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
         } else if (op === OP_GST) {
           const outer = readGroupState(tx);
           const recovery = [];
+          if (outer && outer.pub === 0 && tx.Account === wallet.address) {
+            const saved = rotationBlob(tx);
+            const oca = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4341')?.Memo?.MemoData;
+            for (const copy of [oca ? fromHex(oca) : null, saved?.self?.length ? saved.self : null]) {
+              if (!copy) continue;
+              try {
+                const info = openGroupSelf(wallet, grp.addr, copy);
+                if (info.g === grp.addr && info.e === outer.e && typeof info.k === 'string' && fromB64(info.k).length === 32)
+                  recovery.push({ k: info.k, e: outer.e, from: tx.Account });
+              } catch {}
+            }
+          }
           if (outer && outer.pub === 0 && id?.xPriv) {
             const saved = rotationBlob(tx);
             if (saved?.copies.length) {
@@ -707,7 +771,7 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
               } catch {}
             }
           }
-          const st = decodeState(tx, grp, recovery);
+          const st = decodeState(tx, grp, recovery, context);
           if (st?.unreadable) {
             if (!(grp.admins || []).length) grp.missedPrivate = true;
             else if (!grp.isPublic && groupRole(before, tx.Account) && st.e > (grp.stateEpoch || 1)) {
@@ -721,9 +785,11 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
             if (acceptedState) {
               // Keep decrypted recovery copies for any later verification of this signed state.
               for (const c of recovery) {
-                if (!(grp.keyCandidates || []).some(x => x.e === c.e && x.from === c.from && x.k === c.k))
-                  grp.keyCandidates = [...(grp.keyCandidates || []), c];
+                const previous = (grp.keyCandidates || []).find(x => sameCandidate(x, c.from, c.e, c.k));
+                if (previous) previous.ledgerCopy = true;
+                else grp.keyCandidates = [...(grp.keyCandidates || []), { ...c, ledgerCopy: true }];
               }
+              if (context && st.act?.t === 'leave') context.departures.set(st.e, { from: tx.Account, at });
               delete grp.missedPrivate;
               if (st.n) grp.name = st.n;
               if (typeof st.d === 'string') grp.desc = st.d;
@@ -735,7 +801,14 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
               grp.av = st.av || null;
               grp.stateEpoch = st.e;
               grp.epoch = Math.max(grp.epoch || 1, st.e);
-              if (st.receivedKey && !grp.keys[st.e]) grp.keys[st.e] = st.receivedKey;
+              if (st.receivedKey) {
+                let replace = !grp.keys[st.e];
+                if (!replace && grp.keys[st.e] !== st.receivedKey && outer.pub === 0) {
+                  try { openGroupState(fromB64(grp.keys[st.e]), grp.addr, st.e, outer.iv, outer.ct); }
+                  catch { replace = true; }
+                }
+                if (replace) grp.keys[st.e] = st.receivedKey;
+              }
               if (!grp.isPublic && !grp.keys[st.e]) grp.removedEpoch = st.e;
               else if (!grp.isPublic && st.e >= grp.epoch) delete grp.removedEpoch;
             }
@@ -813,9 +886,68 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
     }
   }
 
+  if (grp.keyRecoveryVersion !== 2) {
+    grp.keyRecoveryVersion = 2;
+    stateChanged = true;
+  }
+  const latestRoles = (grp.roleTimeline || []).at(-1);
+  if (latestRoles) {
+    const admins = [...latestRoles[1]];
+    const mods = latestRoles[2].filter(u => !admins.includes(u) && !isGroupBanned(grp, u));
+    if (JSON.stringify(grp.admins || []) !== JSON.stringify(admins) || JSON.stringify(grp.mods || []) !== JSON.stringify(mods)) {
+      grp.admins = admins;
+      grp.mods = mods;
+      stateChanged = true;
+    }
+  }
+  if (!grp.isPublic && grp.removedEpoch && grp.stateEpoch >= grp.removedEpoch && grp.keys?.[grp.stateEpoch]) {
+    delete grp.removedEpoch;
+    stateChanged = true;
+  }
   if (maxLedger > grp.lastLedger) { grp.lastLedger = maxLedger; stateChanged = true; }
   return { stateChanged, newMsgs };
 }
+
+const groupSyncQueues = new WeakMap();
+const lastRoleReconciliation = new WeakMap();
+async function syncWithKeyChecks(wallet, id, grp, seenTx, saveMessage, unavailableSet) {
+  // Periodically replay the ledger so cached roles cannot remain stale on either side.
+  const reconcile = Date.now() - (lastRoleReconciliation.get(grp) || 0) >= 20000;
+  if (reconcile) grp.lastLedger = -1;
+  const context = { departures: new Map(), provisional: false };
+  // Identify deliveries saved by earlier versions.
+  const pending = (grp.keyCandidates || []).filter(c => c.dm && !c.ledgerCopy && !grp.keys?.[c.e]);
+  if (!grp.isPublic && pending.length) {
+    const full = !(grp.lastLedger >= 0) || grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2;
+    if (full || pending.some(c => !c.rejected)) {
+      const draft = structuredClone(grp);
+      const probe = { departures: new Map(), provisional: true };
+      await syncGroupInner(wallet, id, draft, new Set(seenTx), async () => {}, new Set(unavailableSet), probe);
+      context.entries = probe.entries;
+      context.departures = probe.departures;
+      context.policy = new Set();
+      for (const c of grp.keyCandidates || []) {
+        if (!c.dm) continue;
+        const allowed = c.ledgerCopy || keyDeliveryAllowed(draft, c, probe.departures);
+        if (allowed) {
+          context.policy.add(candidateId(c));
+          delete c.rejected;
+        } else c.rejected = true;
+      }
+    }
+  }
+  const result = await syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableSet, context);
+  if (reconcile) lastRoleReconciliation.set(grp, Date.now());
+  return result;
+}
+export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailableSet = new Set()) {
+  const previous = groupSyncQueues.get(grp) || Promise.resolve();
+  const run = previous.catch(() => {}).then(() => syncWithKeyChecks(wallet, id, grp, seenTx, saveMessage, unavailableSet));
+  groupSyncQueues.set(grp, run);
+  try { return await run; }
+  finally { if (groupSyncQueues.get(grp) === run) groupSyncQueues.delete(grp); }
+}
+
 
 // On-demand public group catalog (paginated, cached, newest first, max 3 pages; NEVER called at login).
 let catalogCache = [];

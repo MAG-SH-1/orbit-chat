@@ -26,7 +26,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 27 chunks (`pwac1`–`pwac27`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 28 chunks (`pwac1`–`pwac28`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -149,9 +149,23 @@ Leaving works as follows:
 
 Ledger action buttons show progress and disable related buttons until the action finishes. A notification above the dialog reports success or an error.
 
+### Recovering a group key
+
+Clients automatically re-read private group history once after updating and recover the user's own sealed copy of a group key, a copy sealed for that user in the rotation Blob, or a key delivered by an encrypted direct message. If the current key is still missing, the group shows **Request key**. This sends an encrypted direct message to each other current admin and moderator. The request appears as a card in the direct chat. An admin or moderator who has the newest key can answer with **Send key**; the card shows a spinner and then **Key sent ✓**. Other users see **Only an admin can answer**. Only current members who are not banned can receive the key this way. Each request and each reply costs a normal message fee.
+
+Changing a member's role does not rotate the key. A promoted or demoted member keeps the keys of all epochs already stored on their device.
+
+The request card shows the group name, avatar and shortened address. Requests from non-members or banned members are marked **not a member – ignored**. The client rechecks roles and membership against the ledger before sending a key. A key delivered by direct message is accepted only if its sender was an admin or moderator when sending and still holds one of those roles, except for the initial key left by an admin who leaves the group.
+
+### Live updates
+
+The client subscribes through the Xahau Testnet WebSocket to validated transactions involving the user's account, every active group account and the app account. On a transaction it synchronizes messages, roles, keys and avatars. It also polls every 20 seconds, including when the WebSocket is disconnected. Returning to the tab, making it visible, or reconnecting triggers a full resynchronization.
+
+Each build embeds a version identifier, and the publisher writes the same identifier into the app account's loader. The client checks that identifier periodically and when returning to the app or reconnecting. If it differs, the banner **New version, tap to update** reloads the app when tapped.
+
 ### Group avatars
 
-An admin can change the group avatar in **Group Info** with **Change group avatar**. The choices are a URIToken NFT owned by that admin, a Gravatar, or the default identicon generated from the group address. Each change publishes one signed `GST`. Clients show an NFT only while the admin who selected it still owns it on the ledger; otherwise they show the identicon. For Gravatar, the admin enters an email address and the transaction stores only its hash, never the email itself. Group avatars appear in the chat list, the group header, the public catalog, and invitation cards. Existing groups without an avatar use the default identicon.
+An admin can change the group avatar in **Group Info** with **Change group avatar**. The choices are a URIToken NFT owned by that admin, a Gravatar, or the default identicon generated from the group address. Each change publishes one signed `GST`. Clients show an NFT only while the admin who selected it still owns it on the ledger; otherwise they show the identicon. For Gravatar, the admin enters an email address and the transaction stores only its hash, never the email itself. Group avatars appear in the chat list, the group header, the public catalog, and invitation cards. Existing groups without an avatar use the default identicon. Members’ clients periodically read new signed group updates and refresh the avatar in the chat list, the open group header, and Group Info. If an avatar image fails to load, the client retries automatically on later refreshes. NFT avatars use the smaller thumbnail when the metadata provides one.
 
 ### Group bans and deletion
 
@@ -163,6 +177,12 @@ None of these actions removes transactions from the ledger. A modified client ca
 
 The general **Orbit Chat** admin is the Alice test wallet, `rJyRugfFfuMafspUqCy7uY3zPoYYr9SWWU`.
 
+### Chat order and pinned chats
+
+The official public **Orbit Chat** (address r4djMiKF9v5at26HcMhsPfawheRTEmdYcz) always appears first in the chat list unless the user hides it. It is not hidden automatically after five days. Unhiding it returns it to the top. Search results retain this order when the matching chats are displayed.
+
+Long-pressing or right-clicking another chat or group opens a menu with **Pin** or **Unpin**. Each visible chat row also has a 📌 button. Pinned chats appear immediately after Orbit Chat, in the order they were pinned, and show a 📌 marker. Unpinning returns a chat to its normal position by recent activity. Pins are stored in the wallet's local IndexedDB on that device, like the mute setting, and do not create ledger transactions.
+
 ### Hiding groups
 
 Groups, including the general **Orbit Chat**, have the same Hide/Unhide controls as direct chats. Hidden groups appear together with hidden chats in the collapsible **Hidden chats** list, newest first. A group is automatically hidden after five days without a group message, measured from the ledger time of its last message (or from creation, rejoining, or a manual unhide if later). A new group message brings the group back. Muted groups also return, but without an unread badge. Hiding is stored locally on the device and costs nothing. These messages remain on the ledger.
@@ -173,7 +193,7 @@ Unread badges appear next to each chat and group, and the Chats tab shows the to
 
 ### Hiding and deleting chats
 
-- **Hide** moves a chat to the collapsible **Hidden chats** list for free. Chats with no sent or received message for five days are hidden automatically, based on ledger time. Both lists show the newest chats first. A new message brings a hidden chat back. Manual hide and unhide choices are local to the device.
+- **Hide** moves a chat to the collapsible **Hidden chats** list for free. Chats with no sent or received message for five days are hidden automatically, based on ledger time. Unpinned chats are ordered by recent activity, after Orbit Chat and pinned chats. A new message brings a hidden chat back. Manual hide and unhide choices are local to the device.
 - **Delete chat** writes an encrypted `DEL` marker to the ledger. The chat disappears from both lists on every device after syncing. Nothing is erased from the ledger. A new sent or received message restores the chat with whatever history the device can read.
 
 ### Avatars
@@ -189,6 +209,18 @@ Each avatar change costs one registration transaction fee. Loading and viewing a
 Use **Send XAH** in Wallet & Settings, on another user's profile, or in a direct chat header. Enter a recipient address or search for a nickname, then enter the amount and an optional destination tag and memo. The confirmation screen shows the amount, network fee, recipient, and balance remaining above the reserve. An unactivated recipient must receive at least the current account reserve (1 XAH on testnet).
 
 Payments, destination tags, payment memos, and tips are public on Xahau. If the recipient is a known Orbit group, the general Orbit Chat account, or an account whose master key is disabled and whose regular key is the black-hole address, the app shows a red warning. Sending then requires checking **I understand the XAH will be lost**.
+
+### Payment notices
+
+Every successful native XAH payment received by the user appears as a system message, whether it is an Orbit Chat transfer, a tip, or a transfer from another wallet. The recipient sees **💸 You received X XAH from …**, the time, and a link to the transaction on the Xahau testnet explorer. For a tip, the notice also identifies the original message when it is available. The sender sees **💸 You sent X XAH to …** if a direct chat with the recipient exists.
+
+Incoming payments appear in chronological order in the direct chat with the sender and count as unread. If there is no direct chat, Orbit Chat creates one containing the payment notice; replying there starts a normal encrypted conversation. A new incoming payment also brings back a hidden or deleted chat. An outgoing payment alone does not create a conversation.
+
+These notices are derived from the user's own account history, with a one-time backfill for existing devices, and are therefore restored when signing in on another device. Failed payments, token-only payments, amounts below 0.000001 XAH, and internal application transactions are excluded. Group messages retain their existing tip markers.
+
+### Copying addresses
+
+Tap a shortened address or the copy icon next to it to copy the full address. This works in Group Info, user profiles, wallet settings, chat headers, and other places that show shortened addresses. Orbit Chat uses the clipboard API, falls back to the browser's copy command if needed, and shows a **Copied** notification.
 
 The **+** next to another user's message opens a small menu with 0.1, 0.5, and 1 XAH and **Custom**. After confirmation, a direct Payment goes to the message author with a public OTP memo identifying the chat and message. Clients read successful tips from the ledger and show the tip under the message. Only users can receive tips.
 

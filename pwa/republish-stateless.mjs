@@ -74,6 +74,8 @@ const loaderScript = loader.match(/<script>([\s\S]*)<\/script>/)[1];
 const { minify: minifyLoader } = await import('/workspace/lex117/node_modules/terser/dist/bundle.min.js');
 const minLoader = await minifyLoader(loaderScript, { compress: { passes: 2 }, mangle: true });
 loader = loader.replace(loaderScript, () => minLoader.code);
+const appVersion = html.match(/<meta name="orbit-version" content="([a-f0-9]{16})">/)?.[1];
+if (appVersion) loader = loader.replace('</html>', '<!--orbit-version:' + appVersion + '--></html>');
 assert.equal(checkAppLoader(loader), 'ok', 'loader checkAppLoader failed');
 for (const p of parts) assert.equal(checkAppLoader(p), 'ok', 'chunk checkAppLoader failed');
 
