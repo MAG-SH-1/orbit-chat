@@ -1,8 +1,9 @@
+import { NETWORK_ID, NETWORK_NAME, XAMAN_NETWORK, storageKey } from './network.js';
 // Xaman OAuth2 PKCE. The API key is public. The API secret is never used in the browser.
 export const XAMAN_API_KEY = '77831c34-12e8-4dee-bad3-61cd7cf9b4c2';
 
-const PKCE_KEY = 'orbit_xaman_pkce_v1';
-const JWT_KEY = 'orbit_xaman_jwt_v1';
+const PKCE_KEY = storageKey('orbit_xaman_pkce_v1');
+const JWT_KEY = storageKey('orbit_xaman_jwt_v1');
 
 export function xamanConfigured() {
   return typeof XAMAN_API_KEY === 'string' && XAMAN_API_KEY.trim().length > 0;
@@ -60,7 +61,7 @@ export async function startXamanSignIn() {
     code_challenge: challenge,
     code_challenge_method: 'S256',
     state,
-    force_network: 'XAHAUTESTNET',
+    force_network: XAMAN_NETWORK,
     scope: 'openid',
   });
   location.assign('https://oauth2.xumm.app/auth?' + q.toString());
@@ -136,8 +137,8 @@ export async function createXamanPayload(txjson, instruction) {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + jwt.jwt },
     body: JSON.stringify({
-      txjson: { ...txjson, Account: jwt.account, NetworkID: 21338 },
-      options: { force_network: 'XAHAUTESTNET', submit: true },
+      txjson: { ...txjson, Account: jwt.account, NetworkID: NETWORK_ID },
+      options: { force_network: XAMAN_NETWORK, submit: true },
       custom_meta: { instruction: instruction || 'Orbit Chat' },
     }),
   });

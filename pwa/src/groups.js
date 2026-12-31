@@ -1,4 +1,5 @@
-import { verifySender } from './chatbind.js';
+import { IS_MAINNET, MAINNET_GROUP, EXPLORER_BASE } from './network.js';
+import { verifySender, loadRoleBindings, delegatedMains } from './chatbind.js';
 import {
   APP_ACCOUNT, BLACKHOLE_ADDR, encodeAddress, concat, generateWallet, isValidAddress,
   utf8, fromUtf8, fromHex, toHex, toB64, fromB64, rpc, walletFromSeed,
@@ -13,7 +14,7 @@ import {
 } from './crypto.js';
 import { sealGroupSelf, openGroupSelf, sealNoteToPeer, openNoteFromPeer, sealRotationKey, openRotationKey } from './archive.js';
 
-export const DEFAULT_GROUP = {
+export const DEFAULT_GROUP = IS_MAINNET ? MAINNET_GROUP : {
   addr: 'r4djMiKF9v5at26HcMhsPfawheRTEmdYcz',
   name: 'Orbit Chat',
   desc: 'General public chat on Xahau Testnet',
@@ -42,7 +43,7 @@ const fromB64Url = s => {
 export function makeInviteLink(grp) {
   const key = grp.keys?.[grp.epoch];
   if (!key) return '';
-  return 'https://testnet.xahauwin.com/account/' + APP_ACCOUNT + '#webapp#g=' + grp.addr +
+  return EXPLORER_BASE + '/account/' + APP_ACCOUNT + '#webapp#g=' + grp.addr +
     '&k=' + toB64Url(fromB64(key)) + '&e=' + (grp.epoch || 1) +
     '&n=' + encodeURIComponent(grp.name || 'Group') + (grp.isPublic ? '&p=1' : '');
 }
@@ -314,16 +315,42 @@ export async function createGroup(wallet, { name, desc, isPublic, enhancedSecuri
   }
 }
 
-export const isGroupBanned = (grp, addr) => !!grp && (grp.banned || []).includes(addr);
+export const isGroupBanned = (grp, addr) => !!grp &&
+  ((grp.banned || []).includes(addr) || delegatedMains(addr).some(m => (grp.banned || []).includes(m)));
 
-export function groupRole(grp, addr) {
+export function groupRole(grp, addr, at = null) {
   if (!grp || !addr) return '';
-  if ((grp.admins || []).includes(addr)) return 'admin';
-  if ((grp.mods || []).includes(addr)) return 'moderator';
+  const ids = [addr, ...delegatedMains(addr, at).filter(m => !(grp.banned || []).includes(m))];
+  if (ids.some(u => (grp.admins || []).includes(u))) return 'admin';
+  if (ids.some(u => (grp.mods || []).includes(u))) return 'moderator';
   return '';
 }
+async function loadGroupRoleBindings(grp, entries, initial = []) {
+  const users = new Set([...initial, ...(grp?.admins || []), ...(grp?.mods || [])]);
+  for (const s of grp?.pollHistory || []) {
+    for (const u of [...(s.admins || []), ...(s.mods || [])]) users.add(u);
+  }
+  for (const entry of entries) {
+    const tx = entry.tx || entry.tx_json;
+    if (!tx || entry.meta?.TransactionResult !== 'tesSUCCESS' || tx.TransactionType !== 'Invoke' || param(tx, 'OP') !== OP_GST) continue;
+    let st = readGroupState(tx);
+    if (!st || st.closed) continue;
+    if (st.pub === 0) {
+      const keys = [...Object.entries(grp?.keys || {}).filter(([e]) => Number(e) === st.e).map(([, k]) => k),
+        ...(grp?.keyCandidates || []).filter(c => c.e === st.e).map(c => c.k)];
+      let decoded = null;
+      for (const k of keys) {
+        try { decoded = openGroupState(fromB64(k), tx.Destination, st.e, st.iv, st.ct); break; } catch {}
+      }
+      st = decoded;
+    }
+    if (!st) continue;
+    for (const list of [st.admins, st.mods]) if (Array.isArray(list)) for (const u of list) if (typeof u === 'string') users.add(u);
+  }
+  await loadRoleBindings([...users]);
+}
 export function mayBan(grp, actor, user) {
-  const role = groupRole(grp, actor), target = groupRole(grp, user);
+  const role = groupRole(grp, actor, grp?.actionAt || null), target = groupRole(grp, user, grp?.actionAt || null);
   if (!isValidAddress(user) || actor === user || target === 'admin') return false;
   if (role === 'admin') return true;
   return role === 'moderator' && target === '';
@@ -449,7 +476,7 @@ const validList = a => Array.isArray(a) && a.every(x => isValidAddress(x)) && ne
 
 export function isGroupMember(grp, user) {
   return !!grp && !grp.closed && !!user && !isGroupBanned(grp, user) &&
-    [...(grp.admins || []), ...(grp.mods || []), ...(grp.members || [])].includes(user);
+    [user, ...delegatedMains(user)].some(u => [...(grp.admins || []), ...(grp.mods || []), ...(grp.members || [])].includes(u));
 }
 const candidateId = c => JSON.stringify([c.from, c.e, c.k]);
 const sameCandidate = (c, from, e, k) => c.from === from && c.e === e && c.k === k;
@@ -485,7 +512,8 @@ function keyDeliveryAllowed(grp, c, departures) {
   if (c.at) {
     let role = null;
     for (const t of grp.roleTimeline || []) if (beforePos(t[0], c.at) <= 0) role = t;
-    if (!role || !(role[1].includes(c.from) || role[2].includes(c.from))) return false;
+    const ids = [c.from, ...delegatedMains(c.from, c.at)];
+    if (!role || !ids.some(u => role[1].includes(u) || role[2].includes(u))) return false;
   }
   return true;
 }
@@ -553,10 +581,10 @@ function allowedTransition(grp, tx, next) {
   const actor = tx.Account;
   if (!(grp.admins || []).length) return !next.act;
   if (next.e < (grp.stateEpoch || 0)) return false;
-  const role = groupRole(grp, actor);
+  const role = groupRole(grp, actor, grp.actionAt || null);
   if (JSON.stringify(next.av || null) !== JSON.stringify(grp.av || null)) {
     if (role !== 'admin' || next.act) return false;
-    if (next.av?.t === 'nft' && next.av.o !== actor) return false;
+    if (next.av?.t === 'nft' && next.av.o !== actor && !delegatedMains(actor, grp.actionAt || null).includes(next.av.o)) return false;
   }
   const oldMembers = grp.members || [], oldMods = grp.mods || [], oldAdmins = grp.admins || [];
   const curEpoch = grp.stateEpoch || grp.epoch || 1;
@@ -603,7 +631,7 @@ function closePayload(grpAddr, e, admin) {
   return JSON.stringify({ type: 'OrbitGroup-close-v1', g: grpAddr, e, closed: true, admin });
 }
 export async function closeGroup(wallet, grp, estimateOnly = false) {
-  if (!(grp.admins || []).includes(wallet.address)) throw new Error('Only a group admin can delete the group for everyone.');
+  if (groupRole(grp, wallet.address) !== 'admin') throw new Error('Only a group admin can delete the group for everyone.');
   if (grp.closed) throw new Error('This group is already deleted.');
   const e = grp.epoch || 1;
   const o = { v: 1, e, pub: grp.isPublic ? 1 : 0, closed: true,
@@ -625,10 +653,10 @@ function readGroupState(tx) {
   const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4753')?.Memo?.MemoData;
   try { return raw ? JSON.parse(fromUtf8(fromHex(raw))) : null; } catch { return null; }
 }
-export function verifiedClose(tx, addr, admins) {
+export function verifiedClose(tx, addr, admins, at = null) {
   if (tx?.TransactionType !== 'Invoke' || tx.Destination !== addr || param(tx, 'OP') !== OP_GST) return false;
   const st = readGroupState(tx);
-  if (!st || st.v !== 1 || st.closed !== true || !(admins || []).includes(tx.Account)) return false;
+  if (!st || st.v !== 1 || st.closed !== true || ![tx.Account, ...delegatedMains(tx.Account, at)].some(u => (admins || []).includes(u))) return false;
   const pk = signerMatches(tx);
   return !!pk && verifyGroupPayload(pk, addr, st.e, closePayload(addr, st.e, tx.Account), st.sig);
 }
@@ -708,6 +736,8 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
   let newMsgs = 0;
   entries.sort((a, b) => beforePos(position(a), position(b)));
 
+  await loadGroupRoleBindings(grp, entries, grp.addr === DEFAULT_GROUP.addr ? DEFAULT_GROUP.admins : []);
+
   if (full) {
     grp.admins = grp.addr === DEFAULT_GROUP.addr ? [...DEFAULT_GROUP.admins] : [];
     grp.mods = [];
@@ -744,13 +774,13 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
       grp.rolePos = at;
       stateChanged = true;
       if (!grp.closed) {
-        const before = { admins: [...(grp.admins || [])], mods: [...(grp.mods || [])], isPublic: grp.isPublic };
+        const before = { admins: [...(grp.admins || [])], mods: [...(grp.mods || [])], isPublic: grp.isPublic, actionAt: at };
         const ban = readBan(tx, grp.addr);
         const banAllowed = !!ban && mayBan(before, tx.Account, ban.user);
         let acceptedState = op !== OP_GST;
         if (op === OP_GST && readGroupState(tx)?.closed === true) {
           acceptedState = false;
-          if (verifiedClose(tx, grp.addr, grp.admins || [])) grp.closed = true;
+          if (verifiedClose(tx, grp.addr, grp.admins || [], at)) grp.closed = true;
         } else if (op === OP_GST) {
           const outer = readGroupState(tx);
           const recovery = [];
@@ -778,14 +808,14 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
           const st = decodeState(tx, grp, recovery, context);
           if (st?.unreadable) {
             if (!(grp.admins || []).length) grp.missedPrivate = true;
-            else if (!grp.isPublic && groupRole(before, tx.Account) && st.e > (grp.stateEpoch || 1)) {
+            else if (!grp.isPublic && groupRole(before, tx.Account, at) && st.e > (grp.stateEpoch || 1)) {
               grp.removedEpoch = st.e;
             }
           } else if (st && (grp.isPublic === undefined || !!outer.pub === !!grp.isPublic)) {
             if (grp.missedPrivate && !(grp.admins || []).length) {
               // Later invitees receive only the current private key.
               acceptedState = true;
-            } else acceptedState = allowedTransition(grp, tx, st);
+            } else acceptedState = allowedTransition({ ...grp, actionAt: at }, tx, st);
             if (acceptedState) {
               // Keep decrypted recovery copies for any later verification of this signed state.
               for (const c of recovery) {
@@ -846,6 +876,7 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
       if (seenTx.has(h) && !unavailableSet.has(h)) continue;
       const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F474D')?.Memo?.MemoData;
       if (!raw) continue;
+      let parsedMessage = null;
       try {
         const env = JSON.parse(fromUtf8(fromHex(raw)));
         if (env?.v !== 1 || !Number.isInteger(env.e) || !Number.isInteger(env.n) || !env.iv || !env.ct) continue;
@@ -875,14 +906,20 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
             delete msg.unavailable;
           } catch {}
         }
-        if (tx.Account !== wallet.address) {
-          const verdict = await verifySender(tx.Account, tx, [ledger || 0, index || 0]);
-          if (!verdict.ok) { seenTx.add(h); continue; }
-          if (verdict.main) msg.linkedMain = verdict.main;
-        }
-        await saveMessage(msg);
-        newMsgs++;
+        parsedMessage = msg;
       } catch {}
+      if (parsedMessage) {
+        if (tx.Account !== wallet.address) {
+          let verdict;
+          try { verdict = await verifySender(tx.Account, tx, [ledger || 0, index || 0]); }
+          catch (err) { grp.lastLedger = -1; throw err; }
+          if (!verdict.ok) { seenTx.add(h); continue; }
+          if (verdict.main) parsedMessage.linkedMain = verdict.main;
+        }
+        try { await saveMessage(parsedMessage); }
+        catch (err) { grp.lastLedger = -1; throw err; }
+        newMsgs++;
+      }
     } else if (op === OP_JOIN) {
       if (grp.joinPos && beforePos(at, grp.joinPos) <= 0) continue;
       grp.joinPos = at;
@@ -1047,6 +1084,7 @@ export async function loadCatalog(store, force = false) {
       if (closedCatalog.has(item.addr)) return true;
       const entries = await history(item.addr, { forward: true });
       entries.sort((a, b) => beforePos(position(a), position(b)));
+      await loadGroupRoleBindings(null, entries, item.addr === DEFAULT_GROUP.addr ? DEFAULT_GROUP.admins : []);
       const catalogState = { admins: item.addr === DEFAULT_GROUP.addr ? [...DEFAULT_GROUP.admins] : [], mods: [], members: [], banned: [], stateEpoch: 0 };
       for (const entry of entries) {
         const tx = entry.tx || entry.tx_json;
@@ -1063,7 +1101,7 @@ export async function loadCatalog(store, force = false) {
           continue;
         }
         if (op !== OP_GST) continue;
-        if (verifiedClose(tx, item.addr, catalogState.admins)) {
+        if (verifiedClose(tx, item.addr, catalogState.admins, position(entry))) {
           closedCatalog.add(item.addr);
           return true;
         }
@@ -1071,7 +1109,7 @@ export async function loadCatalog(store, force = false) {
         const st = readGroupState(tx);
         if (!st || st.v !== 1 || st.pub !== 1) continue;
         const next = decodeState(tx, catalogGroup);
-        if (next && !next.unreadable && allowedTransition(catalogGroup, tx, next)) {
+        if (next && !next.unreadable && allowedTransition({ ...catalogGroup, actionAt: position(entry) }, tx, next)) {
           Object.assign(catalogState, { n: next.n, name: next.n, d: next.d, desc: next.d,
             admins: next.admins, mods: next.mods, members: next.members, stateEpoch: next.e, av: next.av || null });
         }
@@ -1093,5 +1131,7 @@ export function inviteAuthorized(grp, from, at, epoch) {
     else if (!at) entry = t;
   }
   const prior = entry ? { isPublic: grp.isPublic, admins: entry[1], mods: entry[2] } : grp;
-  return mayInvite(prior, from);
+  if (!at || !entry) return mayInvite(prior, from);
+  const role = groupRole(prior, from, at);
+  return role === 'admin' || (!!prior && !prior.isPublic && role === 'moderator');
 }

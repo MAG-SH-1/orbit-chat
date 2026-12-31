@@ -1,0 +1,21 @@
+{
+  "app": "roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf",
+  "namespace": "D8DDE29FA4C1D281EA430EB82892AE300E3699881BDBF0F6486074F302D1EB29",
+  "startLedger": 28166180,
+  "group": {
+    "addr": "rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus",
+    "name": "Orbit Chat",
+    "desc": "General public chat on Xahau",
+    "isPublic": true,
+    "epoch": 1,
+    "keys": {
+      "1": "GK0NOARRmG1w3ZTwEsH388SI8Jar/5Ek1PxUjBruGWk="
+    },
+    "admins": [
+      "rGCGLNVMAJyvVxJzh8tQiwScbXSpUbWfzN",
+      "rMAGjhTxprnejJyePGVpGWoVayfbCrVZKx"
+    ],
+    "members": [],
+    "isDefault": true
+  }
+}

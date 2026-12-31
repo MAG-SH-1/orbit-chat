@@ -1,3 +1,4 @@
+import { storageKey } from './network.js';
 // IndexedDB persistence with automatic in-memory fallback for sandboxed iframes (e.g. xahauwin inline preview)
 const DB_PREFIX = 'orbit_chat_v1_';
 
@@ -33,7 +34,7 @@ class IDBStore {
 export function openStore(walletAddr) {
   return new Promise(resolve => {
     try {
-      const req = indexedDB.open(DB_PREFIX + walletAddr, 1);
+      const req = indexedDB.open(storageKey(DB_PREFIX) + walletAddr, 1);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions', { keyPath: 'peerAddr' });
@@ -45,6 +46,19 @@ export function openStore(walletAddr) {
       req.onerror = () => resolve(new MemStore());
     } catch {
       resolve(new MemStore());
+    }
+  });
+}
+
+export function deleteStore(walletAddr) {
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.deleteDatabase(storageKey(DB_PREFIX) + walletAddr);
+      req.onsuccess = () => resolve(true);
+      req.onerror = () => resolve(false);
+      req.onblocked = () => resolve(false);
+    } catch {
+      resolve(false);
     }
   });
 }

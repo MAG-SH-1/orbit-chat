@@ -1,4 +1,5 @@
 import { scryptAsync } from '@noble/hashes/scrypt.js';
+import { NETWORK_ID } from './network.js';
 import {
   rpc, utf8, fromUtf8, toHex, fromHex, toB64, fromB64, concat,
   isValidAddress, walletFromSeed, generateWallet,
@@ -57,7 +58,7 @@ export function bindingTxJson(chat, blob) {
   const memo = bindMemo(chat, blob);
   return {
     TransactionType: 'AccountSet',
-    NetworkID: 21338,
+    NetworkID: NETWORK_ID,
     Memos: [{ Memo: { MemoType: toHex(memo.type), MemoData: toHex(memo.data) } }],
   };
 }
@@ -65,7 +66,7 @@ export function revokeTxJson() {
   const memo = revokeMemo();
   return {
     TransactionType: 'AccountSet',
-    NetworkID: 21338,
+    NetworkID: NETWORK_ID,
     Memos: [{ Memo: { MemoType: toHex(memo.type), MemoData: toHex(memo.data) } }],
   };
 }
@@ -186,7 +187,11 @@ export async function bindingsFor(main, fresh = false) {
   if (!fresh && c && Date.now() - c.time < TTL) return c.promise;
   const promise = listBindings(main);
   bindCache.set(main, { time: Date.now(), promise });
-  try { return await promise; }
+  try {
+    const list = await promise;
+    roleBindings.set(main, list);
+    return list;
+  }
   catch (e) { bindCache.delete(main); throw e; }
 }
 export function forgetBindings(main) {
@@ -201,6 +206,23 @@ export async function bindingValidAt(main, chat, at = null) {
   if (!latest || latest.op !== 'bind' || latest.chat !== chat) return false;
   if (at && before(latest, { ledger: at[0], index: at[1] }) > 0) return false;
   return true;
+}
+
+const roleBindings = new Map();
+export async function loadRoleBindings(addresses) {
+  await Promise.all([...new Set(addresses)].filter(isValidAddress).map(async main => {
+    roleBindings.set(main, await bindingsFor(main));
+  }));
+}
+// A verified chat wallet inherits the group roles of its linked main address.
+export function delegatedMains(chat, at = null) {
+  const out = [];
+  if (!chat) return out;
+  for (const [main, list] of roleBindings) {
+    const b = latestOf(list, at);
+    if (b?.op === 'bind' && b.chat === chat && main !== chat) out.push(main);
+  }
+  return out;
 }
 
 // Returns { ok, main }. ok false means the message must be ignored.
@@ -275,11 +297,30 @@ export async function withdrawToMain(chatWallet, linkedMain) {
   const fee = 20;
   const amount = info.drops - reserve - fee;
   if (amount <= 0) throw new Error('Nothing to withdraw above the reserve.');
-  return submitPayment(chatWallet, linkedMain, amount);
+  let submitted = null;
+  let result;
+  try {
+    result = await submitPayment(chatWallet, linkedMain, amount, record => { submitted = record; });
+  } catch (err) {
+    if (submitted && !/^(Rejected:|Failed on ledger:)/.test(err.message || '')) {
+      throw new Error('Could not confirm the withdrawal (' + (err.message || String(err)) + '). Check Wallet history before trying again.');
+    }
+    throw err;
+  }
+  const tx = await rpc('tx', { transaction: result.hash }).catch(() => null);
+  const delivered = tx?.validated && tx.meta?.TransactionResult === 'tesSUCCESS'
+    ? (tx.meta.delivered_amount ?? tx.Amount ?? tx.tx_json?.Amount) : null;
+  const drops = typeof delivered === 'string' && /^[0-9]+$/.test(delivered) ? Number(delivered) : amount;
+  const after = await accountDrops(chatWallet.address).catch(() => null);
+  return {
+    ...result, drops,
+    balanceDrops: after ? after.drops : info.drops - drops - Number(result.fee || 0),
+  };
 }
 
 export async function deletableAccountsEnabled() {
   const r = await rpc('feature', { feature: 'DeletableAccounts' });
+  if (r.error === 'badFeature') return false;
   const feats = r.features || r;
   for (const v of Object.values(feats)) {
     if (v && typeof v === 'object' && v.name === 'DeletableAccounts') return v.enabled === true;

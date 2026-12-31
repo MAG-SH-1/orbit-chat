@@ -3,7 +3,11 @@ import zlib from 'node:zlib';
 import esbuild from 'esbuild';
 import { minify } from '/workspace/lex117/node_modules/terser/dist/bundle.min.js';
 
-const deploy = JSON.parse(fs.readFileSync('/workspace/lex125-msg/mvp/hook/deploy-result.json', 'utf8'));
+const mainnet = process.argv.includes('--mainnet') || process.env.ORBIT_NETWORK === 'mainnet';
+const deploy = JSON.parse(fs.readFileSync(mainnet
+  ? '/workspace/lex125-msg/mvp/pwa/mainnet-config.json'
+  : '/workspace/lex125-msg/mvp/hook/deploy-result.json', 'utf8'));
+if (mainnet && deploy.app !== 'roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf') throw new Error('Wrong mainnet app account');
 
 const res = await esbuild.build({
   entryPoints: ['/workspace/lex125-msg/mvp/pwa/src/app.js'],
@@ -14,7 +18,24 @@ const res = await esbuild.build({
   define: {
     '__APP_ACCOUNT__': JSON.stringify(deploy.app),
     '__HOOK_NS__': JSON.stringify(deploy.namespace),
+    '__ORBIT_MAINNET__': JSON.stringify(mainnet),
+    '__ORBIT_START_LEDGER__': JSON.stringify(mainnet ? deploy.startLedger : -1),
+    '__ORBIT_MAINNET_GROUP__': mainnet ? JSON.stringify(deploy.group) : 'null',
   },
+  plugins: [{
+    name: 'orbit-network',
+    setup(build) {
+      build.onResolve({ filter: /^\.\/network\.js$/ }, args => ({ path: '/workspace/lex125-msg/mvp/pwa/src/network.js', namespace: 'orbit-network' }));
+      build.onLoad({ filter: /.*/, namespace: 'orbit-network' }, args => {
+        const values = mainnet
+          ? { IS_MAINNET: true, NETWORK_ID: 21337, NETWORK_NAME: 'Xahau Mainnet', XAMAN_NETWORK: 'XAHAU', EXPLORER_BASE: 'https://xahauwin.com', RPC_HTTP: 'https://xahau.network', RPC_WS: 'wss://xahau.network', START_LEDGER: deploy.startLedger, MAINNET_GROUP: deploy.group }
+          : { IS_MAINNET: false, NETWORK_ID: 21338, NETWORK_NAME: 'Xahau Testnet', XAMAN_NETWORK: 'XAHAUTESTNET', EXPLORER_BASE: 'https://testnet.xahauwin.com', RPC_HTTP: 'https://xahau-test.net', RPC_WS: 'wss://xahau-test.net', START_LEDGER: -1, MAINNET_GROUP: null };
+        const contents = Object.entries(values).map(([k, v]) => 'export const ' + k + '=' + JSON.stringify(v) + ';').join('\n')
+          + '\nexport const storageKey = key => ' + (mainnet ? "'mainnet_' + key" : 'key') + ';';
+        return { contents, loader: 'js' };
+      });
+    },
+  }],
   write: false,
 });
 let bundle = res.outputFiles[0].text
@@ -119,6 +140,8 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .chathead .avatar{width:38px;height:38px}.back{background:none;border:0;display:flex;color:#a5bfff;padding:4px}
 .messages{flex:1;min-height:0;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
 .day{text-align:center;color:#8391b5;font-size:12px;margin:12px 8px;line-height:1.5}
+.day-sep{display:flex;justify-content:center;margin:12px 8px}
+.day-sep span{background:#172445;color:#c5d4f5;border:1px solid #2c4278;border-radius:999px;padding:3px 12px;font-size:12px;line-height:1.4}
 .info{display:flex;gap:8px;align-items:flex-start;padding:9px 11px;border:1px solid #23345f;background:#0b1430cc;border-radius:12px;font-size:11px;line-height:1.45;color:#99a8ca}
 .info svg{width:15px;height:15px;color:#8fb4ff;margin-top:1px}
 .bubble{max-width:85%;padding:10px 12px 8px;border-radius:15px 15px 15px 4px;background:#111d3ef2;border:1px solid #293d6b;font-size:14px;line-height:1.42;align-self:flex-start;color:#e5ecff;word-break:break-word}
@@ -246,9 +269,11 @@ h3{font-size:17px;font-weight:600;color:#fff}
 
 bundle = (await minify(bundle, { compress: { passes: 3 }, mangle: true, format: { comments: false } })).code;
 const appVersion = (await import('node:crypto')).createHash('sha256').update(bundle).update(css).digest('hex').slice(0, 16);
-const html = '<!doctype html><html lang="en"><head><meta name="orbit-version" content="' + appVersion + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · Xahau Testnet</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
+const html = '<!doctype html><html lang="en"><head><meta name="orbit-version" content="' + appVersion + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a18"><title>Orbit Chat · '+(mainnet ? 'Xahau Mainnet':'Xahau Testnet')+'</title><style>' + css.replace(/\n/g, '') + '</style></head><body><div id="app"></div><script>' + bundle + '</script></body></html>';
 
-fs.writeFileSync('/workspace/lex125-msg/mvp/pwa/index.html', html);
+const outputDir = mainnet ? '/workspace/lex125-msg/mvp/pwa/mainnet/' : '/workspace/lex125-msg/mvp/pwa/';
+fs.mkdirSync(outputDir, { recursive: true });
+fs.writeFileSync(outputDir + 'index.html', html);
 const gz = zlib.gzipSync(Buffer.from(html), { level: 9 });
 const b64 = gz.toString('base64');
 console.log(JSON.stringify({

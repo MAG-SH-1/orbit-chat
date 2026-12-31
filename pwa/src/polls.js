@@ -1,3 +1,5 @@
+import { delegatedMains } from './chatbind.js';
+
 const E = 946684800;
 const cmp = (a, b) => (a[0] - b[0]) || (a[1] - b[1]);
 const HASH = /^[0-9A-Fa-f]{64}$/;
@@ -40,7 +42,9 @@ export function isPollControl(m) {
 
 export function pollEligible(grp, state, user) {
   if (!grp || !state || !user || state.banned.includes(user)) return false;
-  return !!grp.isPublic || state.admins.includes(user) || state.mods.includes(user) || state.members.includes(user);
+  const ids = [user, ...delegatedMains(user)];
+  if (ids.some(u => state.banned.includes(u))) return false;
+  return !!grp.isPublic || ids.some(u => state.admins.includes(u) || state.mods.includes(u) || state.members.includes(u));
 }
 
 export function currentPollState(grp) {
@@ -60,7 +64,12 @@ function stateAt(grp, at) {
   return found >= 0 ? h[found] : h[0];
 }
 
-const role = (s, u) => !s || s.banned.includes(u) ? '' : s.admins.includes(u) ? 'admin' : s.mods.includes(u) ? 'moderator' : '';
+const role = (s, u, at = null) => {
+  if (!s) return '';
+  const ids = [u, ...delegatedMains(u, at)];
+  if (ids.some(x => s.banned.includes(x))) return '';
+  return ids.some(x => s.admins.includes(x)) ? 'admin' : ids.some(x => s.mods.includes(x)) ? 'moderator' : '';
+};
 
 export function validChoices(poll, c) {
   return Array.isArray(c) && c.length > 0 && (poll.m ? c.length <= poll.o.length : c.length === 1) &&
@@ -84,7 +93,7 @@ export function computePolls(grp, messages, now = Math.floor(Date.now() / 1000))
     const s = stateAt(grp, at);
     if (s.closed) continue;
     if (p._oc === 'poll') {
-      if (!['admin', 'moderator'].includes(role(s, m.from)) || time >= p.d) continue;
+      if (!['admin', 'moderator'].includes(role(s, m.from, at)) || time >= p.d) continue;
       const poll = { hash: m.txHash, id: pollId(m.txHash), q: p.q, o: p.o, d: p.d, m: p.m, from: m.from,
         votes: new Map(), closedEarly: false, endAt: null };
       polls.set(m.txHash, poll);
@@ -94,7 +103,7 @@ export function computePolls(grp, messages, now = Math.floor(Date.now() / 1000))
     const poll = byId.get(p.p);
     if (!poll || poll.closedEarly || time >= poll.d) continue;
     if (p._oc === 'pclose') {
-      if (role(s, m.from) === 'admin') {
+      if (role(s, m.from, at) === 'admin') {
         poll.closedEarly = true;
         poll.endAt = at;
         poll.closedBy = m.from;

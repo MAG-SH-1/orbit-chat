@@ -5,6 +5,9 @@ import { directory, latestRegistration, remember } from './directory.js';
 
 const GATEWAYS = ['https://gateway.pinata.cloud/ipfs/', 'https://ipfs.io/ipfs/', 'https://dweb.link/ipfs/'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ORBIT_ICON_URL = 'https://orbitchat.cloud/orbit-icon.png';
+const ORBIT_ICON_ACCOUNTS = new Set(['roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf', 'rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus']);
+const orbitIconHtml = (size = '') => '<div class="avatar user-avatar' + (size ? ' ' + size : '') + '" data-avatar-kind="orbit"><img src="' + ORBIT_ICON_URL + '" alt="" referrerpolicy="no-referrer"></div>';
 const cache = new Map();
 const metadata = new Map();
 const identicons = new Map();
@@ -162,6 +165,18 @@ export async function ownedToken(addr, id) {
 }
 
 async function resolveAvatar(entry) {
+  const linked = await linkedAccounts(entry.addr);
+  if (linked) {
+    // Xaman-linked users: the linked main address first, then the chat wallet.
+    const primary = await resolveOne({ addr: linked.main, fixed: false, reg: null });
+    if (primary.kind !== 'identicon') return primary;
+    if (linked.chat && linked.chat !== linked.main) return resolveOne({ ...entry, addr: linked.chat });
+    return primary;
+  }
+  return resolveOne(entry);
+}
+
+async function resolveOne(entry) {
   const { addr } = entry;
   let reg = directory.get(addr) || null;
   if (!entry.fixed) {
@@ -223,9 +238,20 @@ function start(addr, fixed = false, reg = null) {
   return entry;
 }
 
+let linkedMainLookup = async () => null;
+export function setAvatarMainLookup(fn) { linkedMainLookup = fn; }
+async function linkedAccounts(addr) {
+  try {
+    const linked = await linkedMainLookup(addr);
+    if (linked?.main && linked?.chat && linked.main !== linked.chat) return linked;
+  } catch {}
+  return null;
+}
+
 let avatarAlias = addr => addr;
 export function setAvatarAlias(fn) { avatarAlias = fn; }
 export function avatarHtml(original, size = '') {
+  if (ORBIT_ICON_ACCOUNTS.has(original)) return orbitIconHtml(size);
   const addr = avatarAlias(original) || original;
   if (!isValidAddress(addr)) return '<div class="avatar"></div>';
   const entry = cache.get(addr) || start(addr);
@@ -278,6 +304,9 @@ export function refreshAvatars(addresses = null) {
   }
 }
 export function groupAvatarHtml(addr, avatar = null) {
+  // Public Orbit Chat group uses the Orbit icon unless admins set a group avatar.
+  if (addr === 'rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus' && !avatar) return orbitIconHtml();
+  if (addr === 'roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf') return orbitIconHtml();
   if (!isValidAddress(addr)) return '<div class="avatar"></div>';
   const id = addr + ':' + JSON.stringify(avatar || null);
   let entry = groupCache.get(id);

@@ -1,0 +1,10 @@
+export const IS_MAINNET = typeof __ORBIT_MAINNET__ !== 'undefined' && __ORBIT_MAINNET__;
+export const NETWORK_ID = IS_MAINNET ? 21337 : 21338;
+export const NETWORK_NAME = IS_MAINNET ? 'Xahau Mainnet' : 'Xahau Testnet';
+export const XAMAN_NETWORK = IS_MAINNET ? 'XAHAU' : 'XAHAUTESTNET';
+export const EXPLORER_BASE = IS_MAINNET ? 'https://xahauwin.com' : 'https://testnet.xahauwin.com';
+export const RPC_HTTP = IS_MAINNET ? 'https://xahau.network' : 'https://xahau-test.net';
+export const RPC_WS = IS_MAINNET ? 'wss://xahau.network' : 'wss://xahau-test.net';
+export const START_LEDGER = IS_MAINNET && typeof __ORBIT_START_LEDGER__ !== 'undefined' ? __ORBIT_START_LEDGER__ : -1;
+export const MAINNET_GROUP = IS_MAINNET && typeof __ORBIT_MAINNET_GROUP__ !== 'undefined' ? __ORBIT_MAINNET_GROUP__ : null;
+export const storageKey = key => IS_MAINNET ? 'mainnet_' + key : key;
