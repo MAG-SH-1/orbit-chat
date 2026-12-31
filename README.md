@@ -26,7 +26,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 28 chunks (`pwac1`–`pwac28`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 32 chunks (`pwac1`–`pwac32`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -157,6 +157,20 @@ Changing a member's role does not rotate the key. A promoted or demoted member k
 
 The request card shows the group name, avatar and shortened address. Requests from non-members or banned members are marked **not a member – ignored**. The client rechecks roles and membership against the ledger before sending a key. A key delivered by direct message is accepted only if its sender was an admin or moderator when sending and still holds one of those roles, except for the initial key left by an admin who leaves the group.
 
+### Group mentions
+
+Typing @ in a group message opens an autocomplete list of current group members, with avatars, nicknames and shortened addresses. In public groups, the list also includes people who joined or posted there. Selecting a person inserts @nick and stores that person's wallet address in encrypted metadata attached to the group message, distinguishing members with the same nickname. Only current members who are not banned can be newly mentioned.
+
+Mentions are highlighted, and a message mentioning the current user highlights the message itself. An unread mention adds an @ badge to the chat list even when the group is muted. Tapping a mention opens the member's profile.
+
+### Group polls
+
+An admin or moderator opens **+ → Poll** in a group, next to the message field or next to another member's message. The poll has a question, 2–10 different options, a deadline, and either single or multiple choice. The whole poll must fit in one group message. Polls, votes and early closures use the normal group message format and are encrypted with the group key in private groups. Public group content is readable by anyone.
+
+Each member votes by sending a small group message from their own wallet that references the poll's transaction. Clients count the latest valid vote from each account. Members can change their vote before the deadline. Private groups accept votes only from members, administrators and moderators. Public groups are open, so any account that is not banned can vote there. Clients ignore votes from non-members and banned accounts, and votes whose ledger time is at or after the deadline. These rules are enforced by the client; a modified client can still write a transaction to the ledger.
+
+Each client computes counts, percentages and the list of voters from the ledger. A percentage is the share of voters who selected that option, so percentages in a multiple-choice poll can add up to more than 100%. Anyone who can read the group can see who voted for what. Only an admin can close a poll early. At the deadline, or after an early closure, the poll shows **Closed** with final results. Creating a poll, voting, changing a vote and closing a poll each cost a normal group message fee.
+
 ### Live updates
 
 The client subscribes through the Xahau Testnet WebSocket to validated transactions involving the user's account, every active group account and the app account. On a transaction it synchronizes messages, roles, keys and avatars. It also polls every 20 seconds, including when the WebSocket is disconnected. Returning to the tab, making it visible, or reconnecting triggers a full resynchronization.
@@ -217,6 +231,10 @@ Every successful native XAH payment received by the user appears as a system mes
 Incoming payments appear in chronological order in the direct chat with the sender and count as unread. If there is no direct chat, Orbit Chat creates one containing the payment notice; replying there starts a normal encrypted conversation. A new incoming payment also brings back a hidden or deleted chat. An outgoing payment alone does not create a conversation.
 
 These notices are derived from the user's own account history, with a one-time backfill for existing devices, and are therefore restored when signing in on another device. Failed payments, token-only payments, amounts below 0.000001 XAH, and internal application transactions are excluded. Group messages retain their existing tip markers.
+
+### Links in messages
+
+HTTP and HTTPS URLs in direct and group messages become links after the message text is escaped. Other schemes, including javascript: and data:, remain plain text. Tapping a link first shows **External link** and warns: "You are leaving Orbit Chat for an external site. Check the address before you continue." The dialog shows the domain in bold and the full URL, with **Open**, **Cancel** and **Copy link** buttons. Confirming opens a new tab with noopener and noreferrer. Long-pressing a link does not open it. It opens the message menu with **Copy text** and, when the message contains a link, **Copy link**. If the message contains several links, **Copy link** copies the link that was pressed, or the first link when the rest of the message was pressed.
 
 ### Copying addresses
 

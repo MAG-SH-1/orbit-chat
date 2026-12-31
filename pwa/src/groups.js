@@ -632,7 +632,7 @@ export function verifiedClose(tx, addr, admins) {
   return !!pk && verifyGroupPayload(pk, addr, st.e, closePayload(addr, st.e, tx.Account), st.sig);
 }
 
-export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = null) {
+export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = null, mentions = []) {
   if (grp.closed) throw new Error('This group was deleted by an admin. You cannot send messages here.');
   if (grp.left) throw new Error('You left this group. Rejoin it before sending messages.');
   if (isGroupBanned(grp, wallet.address)) throw new Error('You are banned in this group. Orbit Chat blocks you from sending messages here.');
@@ -647,7 +647,7 @@ export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = 
       nextN = Math.max(nextN, (m.n || 0) + 1);
     }
   }
-  const { envelope, mkFp } = groupEncrypt(fromB64(keyB64), grp.addr, epoch, wallet.address, nextN, clean, reply);
+  const { envelope, mkFp } = groupEncrypt(fromB64(keyB64), grp.addr, epoch, wallet.address, nextN, clean, reply, mentions);
   const memoBytes = utf8(JSON.stringify(envelope));
   if (memoBytes.length > 1200) throw new Error('Group message is too long.');
   const res = await submitInvoke(wallet, {
@@ -665,6 +665,7 @@ export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = 
       to: grp.addr,
       text: clean,
       ...(reply ? { reply: { h: reply.h, s: reply.s, a: reply.a } } : {}),
+      ...(mentions.length ? { mentions } : {}),
       date: res.date || Math.floor(Date.now() / 1000) - 946684800,
       out: true,
       ledger: res.ledger,
@@ -695,7 +696,7 @@ export async function sendJoinRequest(wallet, groupAddr, adminXPub, noteText) {
 
 async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableSet = new Set(), context = null) {
   // Rebuild once for groups saved by earlier versions.
-  if (grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2) {
+  if (grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2 || grp.pollHistoryVersion !== 1) {
     grp.lastLedger = -1;
   }
   const full = !(grp.lastLedger >= 0);
@@ -718,6 +719,8 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
     delete grp.removedEpoch;
     grp.joinHistory = [];
     grp.roleTimeline = [];
+    grp.pollHistory = grp.addr === DEFAULT_GROUP.addr ? [{ at: [-1, 0], time: 0, admins: [...grp.admins], mods: [], members: [], banned: [], closed: false }] : [];
+    grp.pollHistoryVersion = 1;
     grp.av = null;
     grp.requests = [];
     grp.closed = false;
@@ -824,6 +827,16 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
         if (!last || JSON.stringify(last.slice(1)) !== JSON.stringify(roles)) {
           grp.roleTimeline = [...timeline, [at, ...roles]];
         }
+        const ph = grp.pollHistory || [];
+        const snapshot = {
+          at,
+          time: (tx.date || (entry.close_time_iso ? Math.floor(Date.parse(entry.close_time_iso) / 1000) - 946684800 : 0)) + 946684800,
+          admins: [...(grp.admins || [])], mods: [...(grp.mods || [])],
+          members: [...(grp.members || [])], banned: [...(grp.banned || [])], closed: !!grp.closed,
+        };
+        const previous = ph[ph.length - 1];
+        const content = x => JSON.stringify([x.admins, x.mods, x.members, x.banned, x.closed]);
+        if (!previous || content(previous) !== content(snapshot)) grp.pollHistory = [...ph, snapshot];
       }
     }
     if (grp.closed) continue;
@@ -843,7 +856,7 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
           to: grp.addr,
           text: '🔒 Encrypted group message — key unavailable',
           unavailable: true,
-          date: tx.date || 0,
+          date: tx.date || (entry.close_time_iso ? Math.floor(Date.parse(entry.close_time_iso) / 1000) - 946684800 : 0),
           out: tx.Account === wallet.address,
           ledger,
           index,
@@ -856,6 +869,7 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
             const dec = groupDecrypt(fromB64(keyB64), grp.addr, env.e, tx.Account, env);
             msg.text = dec.text;
             if (dec.reply) msg.reply = dec.reply;
+            if (dec.mentions) msg.mentions = dec.mentions;
             msg.mkFp = dec.mkFp;
             delete msg.unavailable;
           } catch {}
@@ -918,7 +932,7 @@ async function syncWithKeyChecks(wallet, id, grp, seenTx, saveMessage, unavailab
   // Identify deliveries saved by earlier versions.
   const pending = (grp.keyCandidates || []).filter(c => c.dm && !c.ledgerCopy && !grp.keys?.[c.e]);
   if (!grp.isPublic && pending.length) {
-    const full = !(grp.lastLedger >= 0) || grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2;
+    const full = !(grp.lastLedger >= 0) || grp.rolesVersion !== 2 || grp.keyRecoveryVersion !== 2 || grp.pollHistoryVersion !== 1;
     if (full || pending.some(c => !c.rejected)) {
       const draft = structuredClone(grp);
       const probe = { departures: new Map(), provisional: true };

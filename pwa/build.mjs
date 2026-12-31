@@ -204,6 +204,43 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .copy-address{display:inline-flex;align-items:center;gap:4px;max-width:100%;vertical-align:middle;cursor:pointer;border-radius:4px}
 .copy-address svg{flex:none;width:13px;height:13px;color:#a5c0ff}
 .copy-address:hover,.copy-address:focus-visible{color:#fff;text-decoration:underline}
+.group-plus{width:40px;height:44px;min-height:44px;flex:none;padding:0;border-radius:50%}
+#group-plus-menu{position:fixed;z-index:150;padding:5px;border:1px solid #3b528c;border-radius:14px;background:#101c3bfa;box-shadow:0 4px 16px #0008}
+#group-plus-menu button{min-height:40px;padding:6px 16px;border:0;border-radius:9px;background:#1b2c57;white-space:nowrap}
+#tip-mini-menu{flex-wrap:wrap;justify-content:center}
+.bubble.poll-bubble{width:330px}
+.poll-question{font-weight:600;font-size:15px;overflow-wrap:anywhere}
+.poll-kind{margin:2px 0 9px}
+.poll-option{display:block;width:100%;text-align:left;margin:6px 0;padding:8px 10px;border:1px solid #ffffff25;border-radius:10px;background:#060c2088;color:#e5ecff;font-size:13px}
+.poll-option.selected{border-color:#70e8b2}
+.poll-option:disabled{cursor:default;opacity:.9}
+.poll-option-line{display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;overflow-wrap:anywhere}
+.poll-option-line>span:last-child{white-space:nowrap;color:#b3c0df}
+.poll-bar{display:block;height:6px;border-radius:4px;background:#ffffff20;overflow:hidden}
+.poll-bar>span{display:block;height:100%;background:linear-gradient(90deg,#4d91ff,#9476ff);border-radius:4px}
+.poll-footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px;margin-top:9px;font-size:11px;color:#d2defa}
+.poll-voters{margin-top:7px;font-size:12px;color:#c3d2f5;overflow-wrap:anywhere}
+.poll-voters summary{cursor:pointer;color:#b5cbff}
+.poll-submit{min-height:34px;padding:6px 10px;font-size:12px;margin-top:8px}
+.poll-progress{margin-top:8px;font-size:12px}
+.poll-error{color:#ffb4b4;margin-top:7px}
+.poll-edit-option{display:flex;gap:6px;margin-bottom:6px}
+#poll-dialog{z-index:200}
+.message-link{color:#b9d2ff;text-decoration:underline;overflow-wrap:anywhere;cursor:pointer}
+#copy-toast{z-index:300}
+#link-confirm{z-index:210}#link-confirm .link-domain{margin-top:12px;font-size:14px}
+#link-confirm h3,#link-confirm .link-domain,#link-confirm .link-full-url{overflow-wrap:anywhere}
+#link-confirm .link-full-url{font-size:13px;line-height:1.5;margin-top:12px;color:#dfe8ff;user-select:text;-webkit-user-select:text}
+#link-confirm a.btn{text-decoration:none}
+.mention{color:#c9dcff;background:#638fff40;border-radius:5px;padding:0 3px;font-weight:600;cursor:pointer;overflow-wrap:anywhere}
+.mention-me{color:#fff0b3;background:#ffd16633}
+.bubble.mentioned-me{border-color:#ffd166;box-shadow:0 0 0 1px #ffd16666}
+.badge.mention-badge{background:#a97816;flex:none}
+#mention-menu{position:fixed;z-index:180;max-height:240px;overflow-y:auto;padding:5px;border:1px solid #3b528c;border-radius:12px;background:#101c3bfa;box-shadow:0 4px 16px #0008}
+#mention-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:6px 8px;border:0;border-radius:8px;background:transparent;text-align:left;font-size:13px}
+#mention-menu button[aria-selected=true],#mention-menu button:hover{background:#3155aa66}
+#mention-menu .mention-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mention-menu .mono{flex:none;font-size:11px}
 #payment-dialog .action-spinner{margin-right:6px}
 `;
 

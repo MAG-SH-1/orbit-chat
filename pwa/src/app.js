@@ -14,6 +14,7 @@ import {
   establishPairKem, recoverPairKem, derivePairKey, pairEncrypt, pairDecrypt
 } from './crypto.js';
 import { openStore } from './store.js';
+import { parsePollMessage, isPollControl, computePolls, pollEligible, currentPollState, validChoices } from './polls.js';
 import {
   sealArchive, openArchive, sealPairKem, openPairKem,
   sealDeletion, openDeletion, sealGroupRestore, openDeletionMarker, createBackup, readBackup
@@ -753,7 +754,9 @@ function wirePeerLinks(scope) {
   }
 }
 
-function openGroupMessageMenu(user, message = null) {
+let messageMenuLink = null;
+function openGroupMessageMenu(user, message = null, link = null) {
+  messageMenuLink = message && safeMessageUrl(link) ? { message, url: safeMessageUrl(link).href } : null;
   if (S.groupBusy) return;
   if (message) closeTipMenu();
   if (S.screen === 'chat' && message || S.screen === 'group' && message && user === S.wallet.address) {
@@ -772,7 +775,7 @@ function openGroupMessageMenu(user, message = null) {
   const cancel = () => { if (timer) clearTimeout(timer); timer = null; };
   const menuTarget = e => {
     if (!(e.target instanceof Element)) return null;
-    if (e.target.closest('button,a')) return null;
+    if (e.target.closest('button,a:not(.message-link)')) return null;
     if (S.screen === 'group' || S.screen === 'chat') {
       const message = e.target.closest('#msg-list [data-message]');
       if (message) return message;
@@ -780,20 +783,45 @@ function openGroupMessageMenu(user, message = null) {
     if (S.screen !== 'group') return null;
     return e.target.closest('#group-members [data-group-user]');
   };
-  const open = el => {
+  const open = (el, event = null) => {
     const h = el.getAttribute('data-message');
     if (h) {
       const m = S.messages.find(x => x.txHash === h);
-      if (m) openGroupMessageMenu(m.from, h);
+      if (m) {
+        const target = event ? event.target : pressedTarget;
+        const a = target instanceof Element ? target.closest('a.message-link') : null;
+        openGroupMessageMenu(m.from, h, a ? a.getAttribute('href') : null);
+      }
     } else openGroupMessageMenu(el.getAttribute('data-group-user'));
   };
+  let pressedTarget = null;
+  let longPressedAt = 0;
+  const originalOpen = open;
+  const openMenu = (el, event = null) => {
+    if (!event || event.pointerType !== 'mouse') {
+      if (!event) longPressedAt = Date.now();
+    }
+    originalOpen(el, event);
+  };
+  document.addEventListener('touchend', e => {
+    if (longPressedAt && Date.now() - longPressedAt < 5000 && e.cancelable) e.preventDefault();
+  }, { passive: false });
+  window.addEventListener('click', e => {
+    if (longPressedAt && Date.now() - longPressedAt < 5000 && e.detail !== 0) {
+      longPressedAt = 0;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
   document.addEventListener('pointerdown', e => {
+    longPressedAt = 0;
+    pressedTarget = e.target;
     cancel();
     if (e.pointerType === 'mouse') return;
     const el = menuTarget(e);
     if (!el) return;
     startX = e.clientX; startY = e.clientY;
-    timer = setTimeout(() => { timer = null; open(el); }, 550);
+    timer = setTimeout(() => { timer = null; openMenu(el); }, 550);
   });
   document.addEventListener('pointermove', e => { if (Math.abs(e.clientX - startX) + Math.abs(e.clientY - startY) > 12) cancel(); });
   document.addEventListener('pointerup', cancel);
@@ -802,7 +830,7 @@ function openGroupMessageMenu(user, message = null) {
     const el = menuTarget(e);
     if (!el) return;
     e.preventDefault(); cancel();
-    open(el);
+    open(el, e);
   });
 })();
 
@@ -1369,7 +1397,7 @@ function unreadCount(addr) {
   let n = 0;
   for (const m of timelineMessages()) {
     if (m.peerAddr !== addr || m.out) continue;
-    if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from))) continue;
+    if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from) || isPollControl(m))) continue;
     if (beforePos([m.ledger || 0, m.index || 0], mark) > 0) n++;
   }
   return n;
@@ -2058,7 +2086,7 @@ function previewText(m) {
   if (m.payment) return paymentText(m);
   const ctrl = !m.isGroup && parseGroupControl(m.text);
   if (ctrl) return ctrl._oc === 'ginv' ? '📩 Group invite: ' + (ctrl.n || 'Group') : '🔑 Group key updated (epoch ' + ctrl.e + ')';
-  if (m.isGroup) return (m.out ? 'You: ' : peerName(m.from) + ': ') + m.text;
+  if (m.isGroup) return (m.out ? 'You: ' : peerName(m.from) + ': ') + pollText(m);
   return (m.out ? 'You: ' : '') + ((!m.unavailable && keyRequestTitle(m.text)) || m.text);
 }
 
@@ -2159,6 +2187,7 @@ function conversationRows(convos) {
     (isChatPinned(c.addr) ? '<span class="small pin-marker" role="img" aria-label="Pinned" title="Pinned">📌</span>' : '') +
     '<span class="time">' + esc(c.time) + '</span></div>' +
     '<div class="preview"><span>' + esc(c.preview) + '</span></div></div>' +
+    (c.isGroup && hasUnreadMention(c.addr) ? '<span class="badge mention-badge" aria-label="Unread mention" title="You were mentioned">@</span>' : '') +
     (c.unread > 0 ? '<span class="badge">' + c.unread + '</span>' : '') +
     (c.addr !== DEFAULT_GROUP.addr && !c.hidden ? '<button type="button" class="hide-chat pin-chat" data-toggle-pin="' + esc(c.addr) +
       '" aria-pressed="' + isChatPinned(c.addr) + '" aria-label="' + (isChatPinned(c.addr) ? 'Unpin ' : 'Pin ') + esc(c.name) +
@@ -3204,6 +3233,9 @@ function openTipMenu(button) {
   menu.innerHTML = ['0.1', '0.5', '1', 'custom'].map(a =>
     '<button type="button" role="menuitem" data-tip-amount="' + a + '">' +
     (a === 'custom' ? 'Custom' : a + ' XAH') + '</button>').join('');
+  if (m.isGroup && S.screen === 'group' && S.activeGroup === m.peerAddr && canCreatePoll(S.groups[m.peerAddr])) {
+    menu.innerHTML += '<button type="button" role="menuitem" data-create-poll="' + esc(m.peerAddr) + '">📊 Poll</button>';
+  }
   document.body.appendChild(menu);
   const r = button.getBoundingClientRect();
   const w = menu.offsetWidth, height = menu.offsetHeight;
@@ -3600,7 +3632,7 @@ async function copyText(text, closeModal = false) {
 async function copyMessageText(h) {
   const m = S.messages.find(x => x.txHash === h);
   if (!m) return;
-  await copyText(String(m.text || ''), true);
+  await copyText(String(parsePollMessage(m) ? pollText(m) : m.text || ''), true);
 }
 function copyAddressHtml(address, full = false) {
   if (!address) return '';
@@ -3649,6 +3681,115 @@ document.addEventListener('keydown', e => {
   copyText(el.getAttribute('data-copy-address'));
 }, true);
 
+function safeMessageUrl(value) {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return null;
+  try {
+    const u = new URL(value);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.hostname ? u : null;
+  } catch { return null; }
+}
+
+function messageTextHtml(text) {
+  // Escape the whole message before turning recognized URLs into links.
+  const escaped = esc(text);
+  const decode = s => s.replace(/&(?:amp|lt|gt|quot|#39);/g, x =>
+    ({ '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" }[x]));
+  const re = /https?:\/\/(?:&amp;|[^\s<>&"'\x60])+/gi;
+  let out = '', last = 0, m;
+  while ((m = re.exec(escaped))) {
+    const before = escaped[m.index - 1] || '';
+    if (/[\w:/@.-]/.test(before)) continue;
+    const prefix = escaped.slice(0, m.index);
+    let tokenStart = prefix.length;
+    while (tokenStart > 0 && !/\s/.test(prefix[tokenStart - 1])) tokenStart--;
+    if (/^.*?(?:javascript|data|vbscript|file):/i.test(decode(prefix.slice(tokenStart)))) continue;
+    let raw = decode(m[0]);
+    while (raw) {
+      const end = raw[raw.length - 1];
+      const pairs = { ')': '(', ']': '[', '}': '{' };
+      if (/[.,!?;:]/.test(end)) { raw = raw.slice(0, -1); continue; }
+      if (pairs[end] && raw.split(end).length > raw.split(pairs[end]).length) { raw = raw.slice(0, -1); continue; }
+      break;
+    }
+    const url = safeMessageUrl(raw);
+    if (!url) continue;
+    const shown = esc(raw);
+    out += escaped.slice(last, m.index) + '<a class="message-link" href="' + esc(url.href) +
+      '" target="_blank" rel="noopener noreferrer">' + shown + '</a>';
+    last = m.index + shown.length;
+  }
+  return out + escaped.slice(last);
+}
+
+(() => {
+  let press = null, suppressed = false;
+  const close = () => document.getElementById('link-confirm')?.remove();
+  document.addEventListener('pointerdown', e => {
+    suppressed = false;
+    const a = e.target instanceof Element && e.target.closest('a.message-link');
+    press = a && e.pointerType !== 'mouse' ? { start: Date.now() } : null;
+  }, true);
+  document.addEventListener('pointerup', e => {
+    if (press && Date.now() - press.start >= 550) suppressed = true;
+    press = null;
+  }, true);
+  document.addEventListener('contextmenu', e => {
+    if (e.target instanceof Element && e.target.closest('a.message-link')) suppressed = true;
+  }, true);
+  const intercept = e => {
+    if (!(e.target instanceof Element)) return;
+    const a = e.target.closest('a.message-link');
+    const confirm = e.target.closest('#link-confirm [data-link-action]');
+    if (!a && !confirm) {
+      if (e.target.id === 'link-confirm') { e.preventDefault(); close(); }
+      return;
+    }
+    e.stopPropagation();
+    if (confirm?.getAttribute('data-link-action') === 'copy') {
+      e.preventDefault();
+      const url = safeMessageUrl(confirm.getAttribute('data-link-url'));
+      if (url) copyText(url.href);
+      return;
+    }
+    if (confirm?.getAttribute('data-link-action') === 'open') {
+      const url = safeMessageUrl(confirm.getAttribute('href'));
+      if (!url) e.preventDefault();
+      setTimeout(close, 0);
+      return;
+    }
+    e.preventDefault();
+    if (confirm) { close(); return; }
+    if (e.type === 'auxclick' && e.button !== 1) return;
+    const blocked = e.type === 'click' && suppressed && e.detail !== 0;
+    suppressed = false;
+    if (blocked) return;
+    const url = safeMessageUrl(a.getAttribute('href'));
+    if (!url) return;
+    close();
+    const dialog = document.createElement('div');
+    dialog.id = 'link-confirm';
+    dialog.className = 'modal-bg';
+    dialog.innerHTML = '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="link-confirm-title">' +
+      '<h3 id="link-confirm-title">External link</h3>' +
+      '<p style="margin-top:12px;font-size:14px;line-height:1.5">You are leaving Orbit Chat for an external site. Check the address before you continue.</p>' +
+      '<p class="link-domain"><strong>' + esc(url.host) + '</strong></p>' +
+      '<p class="link-full-url">' + esc(url.href) + '</p>' +
+      '<button type="button" class="btn secondary" style="margin-top:12px" data-link-action="copy" data-link-url="' + esc(url.href) + '">Copy link</button>' +
+      '<div class="pay-buttons"><button type="button" class="btn secondary" data-link-action="cancel">Cancel</button>' +
+      '<a class="btn" data-link-action="open" href="' + esc(url.href) + '" target="_blank" rel="noopener noreferrer">Open</a></div></div>';
+    document.body.appendChild(dialog);
+    dialog.querySelector('[data-link-action="cancel"]').focus({ preventScroll: true });
+  };
+  document.addEventListener('click', intercept, true);
+  document.addEventListener('auxclick', intercept, true);
+  document.addEventListener('touchend', e => {
+    if (suppressed || (press && Date.now() - press.start >= 550)) {
+      if (e.cancelable) e.preventDefault();
+    }
+  }, { capture: true, passive: false });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+})();
+
 function renderMessageMenu() {
   const m = S.messages.find(x => x.txHash === S.messageMenu);
   if (!m) return '';
@@ -3661,10 +3802,17 @@ document.addEventListener('click', e => {
   if (!(e.target instanceof Element)) return;
   const b = e.target.closest('[data-copy-message]');
   if (b) copyMessageText(b.getAttribute('data-copy-message'));
+  const linkCopy = e.target.closest('[data-copy-link]');
+  if (linkCopy) {
+    const url = safeMessageUrl(linkCopy.getAttribute('data-copy-link'));
+    if (url) copyText(url.href, true);
+  }
 });
 
 
 function replySnippet(text) {
+  const poll = parsePollMessage({ isGroup: true, text });
+  if (poll) text = pollText({ isGroup: true, text });
   const title = keyRequestTitle(text);
   if (title) return Array.from(title).slice(0, 80).join('');
   return Array.from(String(text || '').split(/\r?\n/)[0]).slice(0, 80).join('');
@@ -3677,7 +3825,16 @@ function currentReply() {
   return null;
 }
 function messageMenuItems(h) {
+  const m = S.messages.find(x => x.txHash === h);
+  let links = [];
+  if (m && !m.unavailable && !(m.isGroup && parsePollMessage(m)) && !parseGroupControl(m.text)) {
+    const t = document.createElement('template');
+    t.innerHTML = messageTextHtml(m.text);
+    links = [...t.content.querySelectorAll('a.message-link')].map(a => a.getAttribute('href'));
+  }
+  const selected = messageMenuLink?.message === h ? messageMenuLink.url : links[0];
   return '<button type="button" class="btn secondary" data-copy-message="' + esc(h) + '">Copy text</button>' +
+    (links.length && selected ? '<button type="button" class="btn secondary" data-copy-link="' + esc(selected) + '">Copy link</button>' : '') +
     '<button type="button" class="btn secondary" data-reply-message="' + esc(h) + '">Reply</button>';
 }
 function replyBar() {
@@ -3921,6 +4078,7 @@ function currentView() {
   const activeGrp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
   const moderation = activeGrp ? ':' + Number(isGroupBanned(activeGrp, S.wallet?.address)) + Number(groupUnavailable(activeGrp)) +
     ':' + JSON.stringify([activeGrp.av || null, activeGrp.name, activeGrp.epoch, activeGrp.removedEpoch || null, activeGrp.members?.length || 0]) +
+    ':' + Number(canCreatePoll(activeGrp)) +
     (S.modal ? ':' + JSON.stringify([activeGrp.admins, activeGrp.mods, activeGrp.members, activeGrp.requests, activeGrp.banned, activeGrp.removedEpoch || null]) : '') : '';
   return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '') + moderation;
 }
@@ -3943,6 +4101,10 @@ document.getElementById('app').addEventListener('input', e => {
 });
 function clearDraft(id) {
   const el = document.getElementById(id);
+  if (id === 'inp-msg') {
+    mentionDrafts.delete(el?.dataset.draftKey || draftKey(id));
+    closeMentionMenu();
+  }
   drafts.delete(el?.dataset.draftKey || draftKey(id));
   if (el) el.value = '';
 }
@@ -4005,6 +4167,7 @@ function applyGroupFeedback() {
 }
 function render(background = false) {
   renderInner(background);
+  if (mentionMenu && (S.screen !== 'group' || mentionMenu.key !== messageDraftKey(S.activeGroup))) closeMentionMenu();
   applyGroupFeedback();
 }
 async function withGroupFeedback(kind, label, fn) {
@@ -4064,6 +4227,537 @@ function startLeaveGroup() {
   const p = withGroupFeedback('leave', 'Preparing to leave…', () => startLeaveGroupInner());
   return p;
 }
+
+// Group polls: every poll, vote and closure is a group message on the ledger.
+const pollDrafts = new Map();
+const pollOpenVoters = new Set();
+const pollErrors = new Map();
+let pollBusy = null;
+
+function pollNow() { return Math.floor(Date.now() / 1000); }
+function canCreatePoll(grp) {
+  return !!grp && !!S.wallet && !groupUnavailable(grp) && !grp.removedEpoch &&
+    !isGroupBanned(grp, S.wallet.address) && ['admin', 'moderator'].includes(groupRole(grp, S.wallet.address)) &&
+    !!grp.keys?.[grp.epoch || 1];
+}
+function pollText(m) {
+  const p = parsePollMessage(m);
+  if (!p) return m?.text || '';
+  if (p.invalid) return 'Invalid poll message';
+  if (p._oc === 'poll') return '📊 Poll: ' + p.q;
+  if (p._oc === 'vote') return '📊 Poll vote';
+  return '📊 Poll closed';
+}
+function pollTimeText(poll) {
+  if (poll.closed || pollNow() >= poll.d) return 'Closed · Final results';
+  const left = poll.d - pollNow();
+  const d = Math.floor(left / 86400), h = Math.floor(left % 86400 / 3600);
+  const m = Math.floor(left % 3600 / 60), s = left % 60;
+  return (d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m ? m + 'm ' + s + 's' : s + 's') + ' left';
+}
+function pollCard(grp, m, polls) {
+  const p = parsePollMessage(m);
+  if (p.invalid) return '<div class="small muted">Invalid poll</div>';
+  const poll = polls.get(m.txHash);
+  if (!poll) return '<div class="small muted">Ignored poll: only a current group admin or moderator can create a poll.</div>';
+  const me = S.wallet.address;
+  const mine = poll.votes.get(me) || [];
+  const eligible = !groupUnavailable(grp) && !grp.removedEpoch && !!grp.keys?.[grp.epoch || 1] &&
+    pollEligible(grp, currentPollState(grp), me);
+  const busy = pollBusy?.hash === poll.hash;
+  const disabled = poll.closed || !eligible || !!pollBusy;
+  const selected = poll.m && pollDrafts.has(poll.hash) ? pollDrafts.get(poll.hash) : mine;
+  const h = esc(poll.hash);
+  const options = poll.results.map((r, i) => {
+    const chosen = selected.includes(i);
+    return '<button type="button" class="poll-option' + (chosen ? ' selected' : '') + '" data-poll="' + h +
+      '" data-poll-option="' + i + '" aria-pressed="' + chosen + '"' + (disabled ? ' disabled' : '') + '>' +
+      '<span class="poll-option-line"><span>' + (chosen ? '✓ ' : '') + esc(r.label) + '</span><span>' +
+      r.count + ' · ' + r.percent + '%</span></span><span class="poll-bar"><span style="width:' + r.percent + '%"></span></span></button>';
+  }).join('');
+  let extra = '';
+  if (poll.m && !poll.closed && eligible) {
+    const changed = selected.length > 0 && JSON.stringify([...selected].sort((a, b) => a - b)) !== JSON.stringify(mine);
+    extra = '<button type="button" class="btn poll-submit" data-poll-submit="' + h + '"' +
+      (disabled || !changed ? ' disabled' : '') + '>' + (mine.length ? 'Change vote' : 'Vote') + '</button>';
+  }
+  const admin = !poll.closed && !groupUnavailable(grp) && !isGroupBanned(grp, me) && groupRole(grp, me) === 'admin';
+  return '<div class="poll-card" data-poll-card="' + h + '" aria-busy="' + busy + '">' +
+    '<div class="poll-question">📊 ' + esc(poll.q) + '</div>' +
+    '<div class="small muted poll-kind">' + (poll.m ? 'Multiple choice' : 'Single choice') + '</div>' +
+    options + extra +
+    (busy ? '<div class="loading poll-progress" role="status"><span class="action-spinner"></span>' +
+      (pollBusy.kind === 'close' ? 'Closing poll…' : 'Sending vote…') + '</div>' : '') +
+    (pollErrors.has(poll.hash) ? '<div class="small poll-error" role="alert">' + esc(pollErrors.get(poll.hash)) + '</div>' : '') +
+    '<div class="poll-footer"><span>' + (mine.length ? 'You voted · ' : '') + poll.total + (poll.total === 1 ? ' voter' : ' voters') +
+    '</span><span class="poll-time" data-poll-time="' + h + '" title="' + esc(new Date(poll.d * 1000).toLocaleString()) + '">' +
+    esc(pollTimeText(poll)) + '</span></div>' +
+    (poll.m ? '<div class="small muted">Percentages are based on the number of voters.</div>' : '') +
+    (poll.total ? '<details class="poll-voters" data-poll-voters="' + h + '"' + (pollOpenVoters.has(poll.hash) ? ' open' : '') +
+      '><summary>Who voted</summary>' + poll.voters.map(v => '<div>' + esc(v.user === me ? 'You' : peerName(v.user)) + ' — ' +
+      esc(v.choices.map(i => poll.o[i]).join(', ')) + '</div>').join('') + '</details>' : '') +
+    (admin ? '<button type="button" class="btn secondary poll-submit" data-poll-close="' + h + '"' +
+      (pollBusy ? ' disabled' : '') + '>Close poll</button>' : '') +
+    '</div>';
+}
+
+async function postPollMessage(grp, payload) {
+  const w = S.wallet;
+  const { res, msg } = await sendGroupMessage(w, grp, JSON.stringify(payload), S.messages);
+  if (S.wallet !== w) return msg;
+  await saveMessage(msg);
+  sortMessages();
+  if (S.screen === 'group' && S.activeGroup === grp.addr) markRead(grp.addr);
+  S.balanceDrops -= Number(res.fee || 0);
+  return msg;
+}
+
+async function submitPollAction(hash, kind, choices = null) {
+  const grp = S.groups[S.activeGroup];
+  if (!grp || !S.wallet) return;
+  if (S.sending || pollBusy) { pollErrors.set(hash, 'Wait for the current message to finish sending.'); render(true); return; }
+  const w = S.wallet;
+  S.sending = true;
+  pollBusy = { hash, kind };
+  pollErrors.delete(hash);
+  render(true);
+  try {
+    await refreshGroupState(grp);
+    if (S.wallet !== w) return;
+    const poll = computePolls(grp, S.messages).get(hash);
+    if (!poll) throw new Error('Poll not found.');
+    if (poll.closed || groupUnavailable(grp)) throw new Error('This poll is closed.');
+    if (isGroupBanned(grp, w.address)) throw new Error('You are banned in this group.');
+    if (kind === 'close') {
+      if (groupRole(grp, w.address) !== 'admin') throw new Error('Only a group admin can close a poll.');
+      await postPollMessage(grp, { _oc: 'pclose', p: poll.id });
+    } else {
+      if (!pollEligible(grp, currentPollState(grp), w.address)) throw new Error('Only group members can vote.');
+      if (!validChoices(poll, choices)) throw new Error('Choose a valid option.');
+      const msg = await postPollMessage(grp, { _oc: 'vote', p: poll.id, c: choices });
+      pollDrafts.delete(hash);
+      if (msg.date + RIPPLE_EPOCH >= poll.d) pollErrors.set(hash, 'This vote reached the ledger at or after the deadline and was not counted.');
+    }
+  } catch (err) {
+    pollErrors.set(hash, String(err.message || err));
+  } finally {
+    S.sending = false;
+    pollBusy = null;
+    render(true);
+  }
+}
+
+function closePollMenu() { document.getElementById('group-plus-menu')?.remove(); }
+
+function openPollCreator(addr = S.activeGroup) {
+  closePollMenu();
+  closeTipMenu();
+  const grp = S.groups[addr];
+  if (!canCreatePoll(grp)) { setStatus('Only a group admin or moderator can create a poll.', true); return; }
+  document.getElementById('poll-dialog')?.remove();
+  const dialog = document.createElement('div');
+  dialog.id = 'poll-dialog';
+  dialog.className = 'modal-bg';
+  dialog.dataset.group = addr;
+  const owner = S.wallet;
+  dialog.innerHTML = '<form class="modal" role="dialog" aria-modal="true" aria-label="Create poll">' +
+    '<h3>Create poll</h3>' +
+    '<label class="label-field" for="poll-question">Question</label><input class="input" id="poll-question" maxlength="200" required>' +
+    '<div class="label-field">Options (2–10)</div><div id="poll-options"></div>' +
+    '<button type="button" class="help-link" id="poll-add">+ Add option</button>' +
+    '<label class="label-field" for="poll-type">Voting</label><select class="input" id="poll-type"><option value="0">Single choice</option><option value="1">Multiple choice</option></select>' +
+    '<label class="label-field" for="poll-duration">Deadline</label><select class="input" id="poll-duration">' +
+    '<option value="3600">In 1 hour</option><option value="86400" selected>In 24 hours</option><option value="259200">In 3 days</option>' +
+    '<option value="604800">In 7 days</option><option value="custom">Custom date and time</option></select>' +
+    '<input class="input" id="poll-deadline" type="datetime-local" step="1" aria-label="Custom deadline" style="margin-top:8px;display:none">' +
+    '<p class="note" style="margin-top:10px">Votes and voter names are visible to anyone who can read this group. ' +
+    (grp.isPublic ? 'This is a public group.' : 'The poll and votes are encrypted with the group key.') + ' Creating a poll costs a normal group message fee.</p>' +
+    '<div id="poll-dialog-error" class="small poll-error" role="alert"></div>' +
+    '<div class="pay-buttons"><button type="button" class="btn secondary" id="poll-cancel">Cancel</button>' +
+    '<button type="submit" class="btn" id="poll-create">Create poll</button></div></form>';
+  document.body.appendChild(dialog);
+  const q = s => dialog.querySelector(s);
+  const list = q('#poll-options');
+  let busy = false;
+  const updateOptions = () => {
+    const rows = [...list.children];
+    rows.forEach((row, i) => {
+      const input = row.querySelector('input');
+      input.placeholder = 'Option ' + (i + 1);
+      input.setAttribute('aria-label', 'Option ' + (i + 1));
+      row.querySelector('button').disabled = rows.length <= 2 || busy;
+    });
+    q('#poll-add').disabled = rows.length >= 10 || busy;
+  };
+  const addOption = () => {
+    if (list.children.length >= 10) return;
+    const row = document.createElement('div');
+    row.className = 'poll-edit-option';
+    row.innerHTML = '<input class="input poll-input" maxlength="100" required><button type="button" class="emoji-btn" aria-label="Remove option">×</button>';
+    row.querySelector('button').onclick = () => { if (!busy && list.children.length > 2) { row.remove(); updateOptions(); } };
+    list.appendChild(row);
+    updateOptions();
+  };
+  addOption(); addOption();
+  q('#poll-add').onclick = addOption;
+  q('#poll-cancel').onclick = () => { if (!busy) dialog.remove(); };
+  q('#poll-duration').onchange = () => {
+    const custom = q('#poll-duration').value === 'custom';
+    q('#poll-deadline').style.display = custom ? '' : 'none';
+    q('#poll-deadline').required = custom;
+  };
+  q('form').onsubmit = async e => {
+    e.preventDefault();
+    if (busy) return;
+    const error = q('#poll-dialog-error');
+    error.textContent = '';
+    const question = q('#poll-question').value.trim();
+    const options = [...list.querySelectorAll('input')].map(i => i.value.trim());
+    const duration = q('#poll-duration').value;
+    const d = duration === 'custom' ? Math.floor(new Date(q('#poll-deadline').value).getTime() / 1000) : pollNow() + Number(duration);
+    const payload = { _oc: 'poll', q: question, o: options, d, m: Number(q('#poll-type').value) };
+    if (!pollDefinitionValid(payload)) { error.textContent = 'Enter a question, 2–10 different options and a valid deadline.'; return; }
+    if (d <= pollNow()) { error.textContent = 'Choose a deadline in the future.'; return; }
+    if (S.sending || pollBusy) { error.textContent = 'Wait for the current message to finish sending.'; return; }
+    busy = true;
+    S.sending = true;
+    for (const el of dialog.querySelectorAll('input,select,button')) el.disabled = true;
+    q('#poll-create').innerHTML = '<span class="action-spinner"></span> Creating…';
+    try {
+      if (S.wallet !== owner) throw new Error('The wallet has changed.');
+      await refreshGroupState(grp);
+      if (S.wallet !== owner || !canCreatePoll(grp)) throw new Error('Only a current group admin or moderator can create a poll.');
+      if (d <= pollNow()) throw new Error('Choose a deadline in the future.');
+      try {
+        await postPollMessage(grp, payload);
+      } catch (err) {
+        if (String(err.message || err).includes('too long')) throw new Error('This poll is too long for one message. Shorten the question or options.');
+        throw err;
+      }
+      dialog.remove();
+    } catch (err) {
+      error.textContent = String(err.message || err);
+    } finally {
+      busy = false;
+      S.sending = false;
+      if (dialog.isConnected) {
+        for (const el of dialog.querySelectorAll('input,select,button')) el.disabled = false;
+        q('#poll-create').textContent = 'Create poll';
+        updateOptions();
+      }
+      render();
+    }
+  };
+  q('#poll-question').focus();
+}
+
+function pollDefinitionValid(payload) {
+  const p = parsePollMessage({ isGroup: true, text: JSON.stringify(payload) });
+  return !!p && !p.invalid;
+}
+
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const plus = e.target.closest('#group-plus');
+  if (plus) {
+    e.stopPropagation();
+    const existing = document.getElementById('group-plus-menu');
+    closePollMenu(); closeTipMenu();
+    if (existing) return;
+    const grp = S.groups[S.activeGroup];
+    if (!canCreatePoll(grp)) return;
+    const menu = document.createElement('div');
+    menu.id = 'group-plus-menu';
+    menu.setAttribute('role', 'menu');
+    menu.innerHTML = '<button type="button" role="menuitem" data-create-poll="' + esc(grp.addr) + '">📊 Poll</button>';
+    document.body.appendChild(menu);
+    const r = plus.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, r.left)) + 'px';
+    menu.style.top = Math.max(8, r.top - menu.offsetHeight - 6) + 'px';
+    return;
+  }
+  const create = e.target.closest('[data-create-poll]');
+  if (create) { e.stopPropagation(); openPollCreator(create.getAttribute('data-create-poll')); return; }
+  if (!e.target.closest('#group-plus-menu')) closePollMenu();
+
+  const option = e.target.closest('[data-poll-option]');
+  const submit = e.target.closest('[data-poll-submit]');
+  const close = e.target.closest('[data-poll-close]');
+  if (!option && !submit && !close) return;
+  const grp = S.groups[S.activeGroup];
+  if (S.screen !== 'group' || !grp || !S.wallet) return;
+  const hash = option ? option.getAttribute('data-poll') : submit ? submit.getAttribute('data-poll-submit') : close.getAttribute('data-poll-close');
+  const poll = computePolls(grp, S.messages).get(hash);
+  if (!poll || poll.closed || pollBusy) return;
+  if (close) { submitPollAction(hash, 'close'); return; }
+  const mine = poll.votes.get(S.wallet.address) || [];
+  if (submit) {
+    const draft = pollDrafts.get(hash);
+    if (draft?.length) submitPollAction(hash, 'vote', [...draft].sort((a, b) => a - b));
+    return;
+  }
+  const i = Number(option.getAttribute('data-poll-option'));
+  if (poll.m) {
+    const draft = new Set(pollDrafts.has(hash) ? pollDrafts.get(hash) : mine);
+    if (draft.has(i)) draft.delete(i); else draft.add(i);
+    pollDrafts.set(hash, [...draft].sort((a, b) => a - b));
+    render(true);
+  } else if (!(mine.length === 1 && mine[0] === i)) {
+    submitPollAction(hash, 'vote', [i]);
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  closePollMenu();
+  const cancel = document.getElementById('poll-cancel');
+  if (cancel && !cancel.disabled) cancel.click();
+});
+document.addEventListener('toggle', e => {
+  const el = e.target;
+  if (!(el instanceof Element) || !el.hasAttribute('data-poll-voters') || !el.isConnected) return;
+  const h = el.getAttribute('data-poll-voters');
+  if (el.open) pollOpenVoters.add(h); else pollOpenVoters.delete(h);
+}, true);
+
+setInterval(() => {
+  const dialog = document.getElementById('poll-dialog');
+  if (dialog && (!S.wallet || S.screen !== 'group' || S.activeGroup !== dialog.dataset.group) &&
+      !document.getElementById('poll-cancel')?.disabled) dialog.remove();
+  if (!S.wallet || S.screen !== 'group') { closePollMenu(); return; }
+  const cards = document.querySelectorAll('[data-poll-card]');
+  if (!cards.length) return;
+  const grp = S.groups[S.activeGroup];
+  const polls = computePolls(grp, S.messages);
+  let changed = false;
+  for (const card of cards) {
+    const poll = polls.get(card.getAttribute('data-poll-card'));
+    const time = card.querySelector('[data-poll-time]');
+    if (!poll || !time) continue;
+    const text = pollTimeText(poll);
+    if (text !== time.textContent) {
+      time.textContent = text;
+      if (poll.closed) changed = true;
+    }
+  }
+  if (changed) {
+    render(true);
+    if (typeof requestLiveSync === 'function') requestLiveSync();
+  }
+}, 1000);
+
+// Group mentions. Addresses are carried in encrypted group-message metadata.
+const mentionDrafts = new Map();
+let mentionMenu = null;
+
+function mentionableMembers(grp) {
+  if (!grp || grp.closed) return [];
+  const users = new Set([...(grp.admins || []), ...(grp.mods || []), ...(grp.members || [])]);
+  if (grp.isPublic) {
+    for (const m of S.messages) if (m.isGroup && m.peerAddr === grp.addr && m.from) users.add(m.from);
+    for (const u of grp.joinHistory || []) users.add(u);
+  }
+  return [...users].filter(u => u && !isGroupBanned(grp, u));
+}
+function mentionNick(addr) {
+  const nick = directory.get(addr)?.nick || S.sessions[addr]?.nickname || shortAddr(addr);
+  return String(nick).trim().replace(/\s+/g, ' ');
+}
+function closeMentionMenu() {
+  document.getElementById('mention-menu')?.remove();
+  mentionMenu = null;
+}
+function syncMentionDraft(key, text) {
+  const d = mentionDrafts.get(key);
+  if (!d || d.text === text) return d;
+  const old = d.text;
+  let p = 0;
+  while (p < old.length && p < text.length && old[p] === text[p]) p++;
+  let suffix = 0;
+  while (suffix < old.length - p && suffix < text.length - p &&
+    old[old.length - 1 - suffix] === text[text.length - 1 - suffix]) suffix++;
+  const oldEnd = old.length - suffix, delta = text.length - old.length;
+  d.items = d.items.flatMap(it => {
+    if (it.end <= p) return [it];
+    if (it.start >= oldEnd) return [{ ...it, start: it.start + delta, end: it.end + delta }];
+    return [];
+  });
+  d.text = text;
+  return d;
+}
+function validMentions(grp, m) {
+  if (!grp || !m?.isGroup || m.unavailable || !Array.isArray(m.mentions) || isGroupBanned(grp, m.from)) return [];
+  const users = new Set(mentionableMembers(grp));
+  const senderMember = grp.isPublic || users.has(m.from);
+  if (!senderMember) return [];
+  const text = String(m.text || '');
+  let end = 0;
+  return m.mentions.filter(it => {
+    if (!it || !Number.isInteger(it[1]) || !Number.isInteger(it[2])) return false;
+    const start = it[1], stop = start + it[2];
+    if (start < end || start < 0 || it[2] < 2 || stop > text.length || text[start] !== '@') return false;
+    end = stop;
+    if (users.has(it[0])) return true;
+    // Preserve mentions of people who were members when the message was sent.
+    const at = [m.ledger || 0, m.index || 0];
+    const past = (grp.pollHistory || []).filter(s => beforePos(s.at, at) <= 0).at(-1);
+    return !!past && !past.banned.includes(it[0]) &&
+      [...past.admins, ...past.mods, ...past.members].includes(it[0]);
+  });
+}
+function mentionsMe(grp, m) {
+  return !!S.wallet && validMentions(grp, m).some(it => it[0] === S.wallet.address);
+}
+function hasUnreadMention(addr) {
+  if (!S.readInitialized || !S.wallet) return false;
+  const grp = S.groups[addr];
+  if (!grp) return false;
+  const mark = S.readMarkers[addr] || [0, 0];
+  return S.messages.some(m => m.isGroup && m.peerAddr === addr && !m.out &&
+    !S.hiddenUsers[m.from] && !isGroupBanned(grp, m.from) &&
+    beforePos([m.ledger || 0, m.index || 0], mark) > 0 && mentionsMe(grp, m));
+}
+function mentionMessageHtml(grp, m) {
+  if (m.unavailable) return esc(m.text);
+  const list = validMentions(grp, m);
+  if (!list.length) return messageTextHtml(m.text);
+  const text = String(m.text || '');
+  let out = '', last = 0;
+  for (const [addr, start, len] of list) {
+    out += messageTextHtml(text.slice(last, start));
+    out += '<span class="mention' + (addr === S.wallet.address ? ' mention-me' : '') +
+      '" role="button" tabindex="0" data-mention="' + esc(addr) + '">' + esc(text.slice(start, start + len)) + '</span>';
+    last = start + len;
+  }
+  return out + messageTextHtml(text.slice(last));
+}
+function collectMentions(grp, raw) {
+  const key = messageDraftKey(grp.addr);
+  const d = syncMentionDraft(key, raw);
+  const offset = raw.length - raw.trimStart().length;
+  const users = new Set(mentionableMembers(grp));
+  const result = [];
+  for (const it of d?.items || []) {
+    const start = it.start - offset;
+    if (!users.has(it.a)) throw new Error('A mentioned user is no longer a member of this group. Remove that mention and try again.');
+    if (raw.slice(it.start, it.end) !== it.label) continue;
+    result.push([it.a, start, it.label.length]);
+  }
+  return result.sort((a, b) => a[1] - b[1]);
+}
+
+function showMentionMenu(fetchNames = true) {
+  const inp = document.getElementById('inp-msg');
+  if (!inp || !S.wallet || S.screen !== 'group' || inp.disabled || document.activeElement !== inp) { closeMentionMenu(); return; }
+  const grp = S.groups[S.activeGroup];
+  const cursor = inp.selectionStart ?? inp.value.length;
+  const before = inp.value.slice(0, cursor);
+  const match = before.match(/(^|\s)@([^@\n]{0,40})$/);
+  if (!match || cursor !== inp.selectionEnd) { closeMentionMenu(); return; }
+  const start = match.index + match[1].length;
+  const key = messageDraftKey(S.activeGroup);
+  const d = syncMentionDraft(key, inp.value);
+  if (d?.items.some(it => it.start === start && cursor >= it.end)) { closeMentionMenu(); return; }
+  const q = match[2].toLowerCase();
+  const users = mentionableMembers(grp).filter(u => u !== S.wallet.address);
+  const candidates = users.filter(u => {
+    const names = [mentionNick(u), S.sessions[u]?.nickname || '', u];
+    return names.some(n => n.toLowerCase().includes(q));
+  }).sort((a, b) => {
+    const an = mentionNick(a).toLowerCase(), bn = mentionNick(b).toLowerCase();
+    return Number(bn.startsWith(q)) - Number(an.startsWith(q)) || an.localeCompare(bn);
+  }).slice(0, 8);
+
+  if (fetchNames && (!mentionMenu || mentionMenu.start !== start)) {
+    const missing = users.filter(u => !directory.has(u)).slice(0, 20);
+    Promise.allSettled([
+      refreshDirectory(S.store),
+      ...missing.map(fetchPeerKeys),
+    ]).then(() => {
+      if (mentionMenu && mentionMenu.key === key) showMentionMenu(false);
+    });
+  }
+  const previous = mentionMenu && mentionMenu.key === key && mentionMenu.start === start ? mentionMenu.active : 0;
+  document.getElementById('mention-menu')?.remove();
+  if (!candidates.length) { closeMentionMenu(); return; }
+  mentionMenu = { key, start, end: cursor, candidates, active: Math.min(previous, candidates.length - 1) };
+  const menu = document.createElement('div');
+  menu.id = 'mention-menu';
+  menu.setAttribute('role', 'listbox');
+  menu.setAttribute('aria-label', 'Mention a group member');
+  menu.innerHTML = candidates.map((u, i) =>
+    '<button type="button" role="option" data-mention-choice="' + i + '" aria-selected="' + (i === mentionMenu.active) + '">' +
+    avatarHtml(u, 'avatar-sm') + '<span class="mention-name">' + esc(mentionNick(u)) + '</span><span class="mono muted">' +
+    esc(shortAddr(u)) + '</span></button>').join('');
+  document.body.appendChild(menu);
+  const r = inp.getBoundingClientRect();
+  const width = Math.min(360, window.innerWidth - 16);
+  menu.style.width = width + 'px';
+  menu.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, (window.innerWidth - width) / 2)) + 'px';
+  menu.style.top = Math.max(8, r.top - menu.offsetHeight - 8) + 'px';
+}
+function chooseMention(i) {
+  const inp = document.getElementById('inp-msg');
+  const menu = mentionMenu;
+  if (!inp || !menu || S.screen !== 'group' || menu.key !== messageDraftKey(S.activeGroup)) { closeMentionMenu(); return; }
+  const addr = menu.candidates[i];
+  if (!mentionableMembers(S.groups[S.activeGroup]).includes(addr)) { closeMentionMenu(); return; }
+  const d = syncMentionDraft(menu.key, inp.value) || { text: inp.value, items: [] };
+  mentionDrafts.set(menu.key, d);
+  const label = '@' + mentionNick(addr);
+  const after = inp.value.slice(menu.end);
+  const insert = label + (after.startsWith(' ') ? '' : ' ');
+  inp.value = inp.value.slice(0, menu.start) + insert + after;
+  syncMentionDraft(menu.key, inp.value);
+  d.items = d.items.filter(it => it.end <= menu.start || it.start >= menu.start + label.length);
+  d.items.push({ a: addr, start: menu.start, end: menu.start + label.length, label });
+  d.items.sort((a, b) => a.start - b.start);
+  if (inp.dataset.draftKey !== undefined) drafts.set(inp.dataset.draftKey, inp.value);
+  else drafts.set(menu.key, inp.value);
+  const pos = menu.start + label.length + 1;
+  inp.focus({ preventScroll: true });
+  inp.setSelectionRange(Math.min(pos, inp.value.length), Math.min(pos, inp.value.length));
+  closeMentionMenu();
+}
+document.addEventListener('input', e => {
+  if (!(e.target instanceof HTMLInputElement) || e.target.id !== 'inp-msg' || S.screen !== 'group') return;
+  syncMentionDraft(messageDraftKey(S.activeGroup), e.target.value);
+  showMentionMenu();
+});
+document.addEventListener('keydown', e => {
+  if (mentionMenu && e.target instanceof Element && e.target.id === 'inp-msg' && !e.isComposing) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const n = mentionMenu.candidates.length;
+      mentionMenu.active = (mentionMenu.active + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+      document.querySelectorAll('#mention-menu [data-mention-choice]').forEach((el, i) => el.setAttribute('aria-selected', String(i === mentionMenu.active)));
+      document.querySelector('#mention-menu [aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault(); e.stopPropagation();
+      chooseMention(mentionMenu.active);
+      return;
+    }
+    if (e.key === 'Escape') { e.stopPropagation(); closeMentionMenu(); return; }
+  }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof Element && e.target.matches('[data-mention]')) {
+    e.preventDefault();
+    openUserProfile(e.target.getAttribute('data-mention'));
+  }
+}, true);
+document.addEventListener('pointerdown', e => {
+  if (!(e.target instanceof Element)) return;
+  if (e.target.closest('#mention-menu')) { e.preventDefault(); return; }
+  if (e.target.id !== 'inp-msg') closeMentionMenu();
+}, true);
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const choice = e.target.closest('[data-mention-choice]');
+  if (choice) { e.preventDefault(); chooseMention(Number(choice.getAttribute('data-mention-choice'))); return; }
+  const mention = e.target.closest('[data-mention]');
+  if (mention) { e.preventDefault(); openUserProfile(mention.getAttribute('data-mention')); return; }
+  if (e.target.id === 'inp-msg' && S.screen === 'group') showMentionMenu();
+});
 
 function renderInner(background = false) {
   const root = document.getElementById('app');
@@ -4198,7 +4892,10 @@ function renderInner(background = false) {
       ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history. Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
       ['Groups', 'Each group is its own Xahau account (~1 XAH permanently locked reserve) that is blackholed right after creation so nobody controls it. Group messages use Signal-style Sender Keys (XChaCha20-Poly1305) ratcheted per sender. When an admin removes a member, the group secret rotates to a new epoch and is redistributed to remaining members via 1:1 messages; removed members cannot read new messages. Public groups publish their key in the catalog and are readable by anyone. Invite links and QR codes contain the group key in the URL fragment; anyone with the link can join and read. Messages cannot be deleted from the ledger; Mute and Hide user are local to your device.'],
       ['Group roles', ROLE_HELP + ' Only admins can change roles. Changing a role does not rotate the key or remove existing keys. Orbit Chat verifies the signer of every group change and ignores unauthorized changes. If a private group key is missing, tap Request key; a current admin or moderator who has the newest key can tap Send key on the request card in your direct chat. Only current members who are not banned can request a key. Each request or reply costs a normal message fee.'],
+      ['Group polls', "Admins and moderators can create a poll from the + menu beside the group message field or beside a message. A poll has a question, 2\u201310 options, a deadline, and single or multiple choice. The poll, votes and closure are group messages; in private groups they are encrypted with the group key. Each vote costs a normal group message fee. You can change your vote before the deadline; only your latest vote counts. In private groups only current members can vote. Public groups are open to everyone who is not banned. Votes from non-members, banned users and votes at or after the deadline are ignored. Anyone who can read the group can see the results and who voted for each option. Only an admin can close a poll early. When the deadline passes, the poll shows Closed with final results."],
       ['Bans and deleting groups', 'Admins and moderators can ban and unban users. A ban is signed by an admin or moderator and hides that user\'s past and future messages in Orbit Chat for everyone. Anyone can choose to show hidden messages locally. Banned users cannot send through Orbit Chat. Banning someone in a private group also removes them and rotates the key. An admin can delete a group for everyone; any member can delete it only for themselves on all their devices. None of these actions deletes anything from the ledger: transactions and messages remain there forever, the group account reserve stays frozen, and a modified client could still read or post messages.'],
+      ['Links in messages', 'HTTP and HTTPS links in direct and group messages are clickable. Tap a link to see a warning that you are leaving Orbit Chat for an external site, along with its domain and full address, before opening it in a new tab. The warning dialog also has Copy link. Press and hold a message, including its links, or right-click it to open the message menu with Copy text and, if the message contains a link, Copy link.'],
+      ['Mentions', 'Type @ in a group to choose a member by nickname. Only group members can be mentioned; in public groups this includes members on the list and people who have joined or posted. The mention stores the selected wallet address in the encrypted message payload. Tap a highlighted mention to open that member’s profile. An @ badge in the chat list shows unread mentions of you, even if the group is muted.'],
       ['Pinned chats', 'The official Orbit Chat general chat stays at the top unless you hide it. Unhiding it returns it to the top. To pin another chat or group, long-press or right-click its row and choose Pin, or tap its pin button. Pinned chats follow Orbit Chat in the order you pinned them. Pins are saved only on this device and cost nothing.'],
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
@@ -4235,7 +4932,7 @@ function renderInner(background = false) {
       (msgs.map(m => {
         if (m.payment) return paymentNoticeHtml(m);
         const ctrl = !m.unavailable && parseGroupControl(m.text);
-        let content = esc(m.text);
+        let content = m.unavailable ? esc(m.text) : messageTextHtml(m.text);
         if (ctrl && ctrl._oc === 'ginv') {
           const joined = !groupUnavailable(S.groups[ctrl.g]) && S.groups[ctrl.g].keys?.[ctrl.e] === ctrl.k;
           const declined = !!S.declinedInvites[m.txHash];
@@ -4271,7 +4968,8 @@ function renderInner(background = false) {
     const allMsgs = S.messages.filter(m => m.isGroup && m.peerAddr === S.activeGroup && !S.hiddenUsers[m.from]);
     const bannedMsgs = allMsgs.filter(m => isGroupBanned(grp, m.from));
     const showBanned = !!S.revealBanned?.[S.activeGroup];
-    const msgs = showBanned ? allMsgs : allMsgs.filter(m => !isGroupBanned(grp, m.from));
+    const msgs = (showBanned ? allMsgs : allMsgs.filter(m => !isGroupBanned(grp, m.from))).filter(m => !isPollControl(m));
+    const groupPolls = computePolls(grp, S.messages);
     const iAmBanned = isGroupBanned(grp, S.wallet.address);
     body = '<div class="chathead">' +
       '<button class="back" id="btn-back">' + ic('back') + '</button>' +
@@ -4290,11 +4988,11 @@ function renderInner(background = false) {
         : 'Encrypted with Signal-style Sender Keys (XChaCha20-Poly1305). Senders and times are public on Xahau.') + '</div></div>' +
       (bannedMsgs.length ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
       ((msgs.map(m =>
-        tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' + ' data-message="' + esc(m.txHash) + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' + 
+        tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + (parsePollMessage(m) ? ' poll-bubble' : '') + (mentionsMe(grp, m) ? ' mentioned-me' : '') + '"' + ' data-message="' + esc(m.txHash) + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' + 
         (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + roleHtml(grp, m.from) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
           ((canModerate(grp, m.from) || canManageRole(grp, m.from)) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
         (m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc('You') + roleHtml(grp, m.from) + '</span></div>' : '') +
-        quoteHtml(m) + esc(m.text) + tipMarker(m) +
+        quoteHtml(m) + (parsePollMessage(m) ? pollCard(grp, m, groupPolls) : mentionMessageHtml(grp, m)) + tipMarker(m) +
         '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>')
       ).join('') || '<div class="day">' + (bannedMsgs.length ? 'No visible messages in this group.' : 'No messages in this group yet.') + '</div>')) +
       '</div>' +
@@ -4302,7 +5000,8 @@ function renderInner(background = false) {
       (iAmBanned ? '<div class="banner err" id="banned-self" style="margin:6px 0">You are banned in this group. Orbit Chat blocks you from sending messages here.</div>' : '') +
       replyBar() +
       '<div id="emoji-panel">' + emojiPanel() + '</div>' +
-      '<form class="compose" id="group-send-form"><input class="input msg-in" id="inp-msg" placeholder="' + (iAmBanned ? 'You are banned in this group' : 'Write to group…') + '" autocomplete="off"' + (iAmBanned ? ' disabled' : '') + '>' +
+      '<form class="compose" id="group-send-form">' +
+      (canCreatePoll(grp) ? '<button class="btn secondary group-plus" type="button" id="group-plus" aria-label="More actions" aria-haspopup="menu">' + ic('plus') + '</button>' : '') + '<input class="input msg-in" id="inp-msg" placeholder="' + (iAmBanned ? 'You are banned in this group' : 'Write to group…') + '" autocomplete="off"' + (iAmBanned ? ' disabled' : '') + '>' +
       '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
       '<button class="btn send" type="submit" ' + (S.sending || iAmBanned ? 'disabled' : '') + '>' + ic('send') + '</button></form>' +
       '<div class="cost"><span>≈ 0.00024 XAH / msg · Sender Keys</span><span>' + ic('lock') + ' Signed on device</span></div>' +
@@ -4583,14 +5282,20 @@ function wireEvents() {
     const txt = inp?.value || '';
     const grp = S.groups[S.activeGroup];
     if (!txt.trim() || !grp || S.sending) return;
+    if (parsePollMessage({ isGroup: true, text: txt.trim() })) { setStatus('Use the + menu to create a poll and the poll card to vote.', true); return; }
     if (groupUnavailable(grp)) { setStatus('This group is deleted or unavailable.', true); return; }
     if (isGroupBanned(grp, S.wallet.address)) { setStatus('You are banned in this group. Orbit Chat blocks you from sending messages here.', true); return; }
+    let mentions;
+    try {
+      mentions = collectMentions(grp, txt);
+      if (mentions.length > 10) throw new Error('A message can contain up to 10 mentions.');
+    } catch (err) { setStatus(String(err.message || err), true); return; }
     clearDraft('inp-msg');
     S.sending = true;
     const selectedReply = currentReply();
     setStatus('Encrypting & sealing group message…');
     try {
-      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages, selectedReply);
+      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages, selectedReply, mentions);
       await saveMessage(msg);
       if (S.reply === selectedReply) S.reply = null;
       sortMessages();

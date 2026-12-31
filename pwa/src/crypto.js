@@ -4,7 +4,7 @@ import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { utf8, fromUtf8, toB64, fromB64, toHex, concat, bytesEq } from './xahau.js';
+import { utf8, fromUtf8, toB64, fromB64, toHex, concat, bytesEq, isValidAddress } from './xahau.js';
 
 const SALT_ID = utf8('OrbitChat-v1');
 const SALT_HS = utf8('OrbitChat-Handshake-v1');
@@ -269,23 +269,38 @@ export function senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, n) {
   }
   return mk;
 }
-export function groupEncrypt(groupSecret, groupAddr, epoch, senderAddr, n, text, reply = null) {
+export function groupEncrypt(groupSecret, groupAddr, epoch, senderAddr, n, text, reply = null, mentions = []) {
   const mk = senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, n);
   const nonce = new Uint8Array(24);
   crypto.getRandomValues(nonce);
   const aad = utf8(JSON.stringify(['OrbitGroup-msg-v1', groupAddr, senderAddr, epoch, n]));
   const ct = xchacha20poly1305(mk, nonce, aad).encrypt(utf8(text));
-  return {
-    envelope: attachReply({ v: 1, e: epoch, n, iv: toB64(nonce), ct: toB64(ct) }, mk, nonce, aad, reply),
-    mkFp: toHex(sha256(mk)).slice(0, 12),
-  };
+  const envelope = attachReply({ v: 1, e: epoch, n, iv: toB64(nonce), ct: toB64(ct) }, mk, nonce, aad, reply);
+  if (mentions?.length) {
+    const mentionKey = hkdf(sha256, mk, SALT_ID, utf8('OrbitChat-mentions-v1'), 32);
+    const extra = new Uint8Array([...aad, ...utf8(':mentions:' + envelope.ct)]);
+    envelope.mn = toB64(xchacha20poly1305(mentionKey, nonce, extra).encrypt(utf8(JSON.stringify(mentions))));
+  }
+  return { envelope, mkFp: toHex(sha256(mk)).slice(0, 12) };
+}
+function extractMentions(env, key, aad) {
+  if (!env.mn) return {};
+  try {
+    const mentionKey = hkdf(sha256, key, SALT_ID, utf8('OrbitChat-mentions-v1'), 32);
+    const extra = new Uint8Array([...aad, ...utf8(':mentions:' + env.ct)]);
+    const list = JSON.parse(fromUtf8(xchacha20poly1305(mentionKey, fromB64(env.iv), extra).decrypt(fromB64(env.mn))));
+    if (!Array.isArray(list) || list.length > 10) return {};
+    const mentions = list.filter(x => Array.isArray(x) && x.length === 3 && isValidAddress(x[0]) &&
+      Number.isInteger(x[1]) && x[1] >= 0 && Number.isInteger(x[2]) && x[2] >= 2);
+    return mentions.length ? { mentions } : {};
+  } catch { return {}; }
 }
 export function groupDecrypt(groupSecret, groupAddr, epoch, senderAddr, env) {
   const mk = senderMessageKey(groupSecret, groupAddr, epoch, senderAddr, env.n);
   const nonce = fromB64(env.iv);
   const aad = utf8(JSON.stringify(['OrbitGroup-msg-v1', groupAddr, senderAddr, epoch, env.n]));
   const pt = xchacha20poly1305(mk, nonce, aad).decrypt(fromB64(env.ct));
-  return { text: fromUtf8(pt), mkFp: toHex(sha256(mk)).slice(0, 12), ...extractReply(env, mk, aad) };
+  return { text: fromUtf8(pt), mkFp: toHex(sha256(mk)).slice(0, 12), ...extractReply(env, mk, aad), ...extractMentions(env, mk, aad) };
 }
 export function sealGroupState(groupSecret, groupAddr, epoch, obj) {
   const key = hkdf(sha256, groupSecret, utf8('OrbitGroup-state-v1:' + groupAddr), utf8('epoch:' + epoch), 32);
