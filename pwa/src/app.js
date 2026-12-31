@@ -13,7 +13,7 @@ import {
 } from './chatbind.js';
 import {
   XAMAN_API_KEY, xamanConfigured, startXamanSignIn, finishXamanSignIn, savedJwt,
-  createXamanPayload, topUpLink, clearJwt,
+  createXamanPayload, readXamanPayload, topUpLink, clearJwt,
 } from './xamanauth.js';
 import {
   directory, publicName, latestRegistration, refreshDirectory, remember,
@@ -228,8 +228,10 @@ async function initWallet(w, xamanMain = null) {
   S.emojiOpen = false;
   S.emojiCat = 0;
   S.recentEmoji = (await S.store.get('meta', 'recent-emoji'))?.items || [];
+  restoreTopup();
   S.screen = 'activate';
   render();
+  checkTopup();
   await syncAll();
   startPolling();
 }
@@ -1523,11 +1525,6 @@ async function saveHistory(cache, data) {
   cache.paymentsVersion = 1;
   cache.deletes = data.deletes;
   S.deletedChats = deletionMap(cache.deletes);
-  const topup = S.xamanTopup;
-  if (topup?.known && S.xamanMain && (cache.payments || []).some(p =>
-      isOwnTopup(p) && !topup.known.has(p.txHash) && p.drops === topup.drops)) {
-    S.xamanTopup = null;
-  }
   cache.own = data.own; cache.app = data.app; cache.entries = data.entries;
   const last = data.entries[data.entries.length - 1];
   if (last) cache.position = [last.ledger, last.index];
@@ -1820,7 +1817,6 @@ async function syncAll() {
     if (ai.account_data) {
       S.activated = true;
       S.balanceDrops = Number(ai.account_data.Balance || 0);
-      if (S.xamanTopup && S.xamanTopup.chat === S.wallet.address && S.screen === 'activate') S.xamanTopup = null;
       const wasWaiting = !S.keyRegistered;
       await checkMyRegistration();
        if (!S.keyRegistered) {
@@ -4589,7 +4585,103 @@ function parseTopupAmount(value) {
   return Number(drops);
 }
 
+const XAMAN_TOPUP_KEY = storageKey('orbit_chat_xaman_topup_v1');
+let topupChecking = null, topupCreating = false;
+let topupToastTimer = null;
+
+function saveTopup() {
+  if (S.xamanTopup) {
+    const { known, ...rest } = S.xamanTopup;
+    lsSet(XAMAN_TOPUP_KEY, JSON.stringify({ ...rest, known: [...known] }));
+  } else lsDel(XAMAN_TOPUP_KEY);
+}
+function clearTopup() { S.xamanTopup = null; saveTopup(); }
+function forgetTopup() { clearTopup(); S.xamanTopupChoice = null; }
+function restoreTopup() {
+  let t;
+  try { t = JSON.parse(lsGet(XAMAN_TOPUP_KEY) || 'null'); } catch { t = null; }
+  forgetTopup();
+  if (t && S.xamanMain && S.wallet && t.chat === S.wallet.address && t.main === S.xamanMain) {
+    S.xamanTopup = { ...t, known: new Set(t.known || []) };
+    saveTopup();
+  }
+}
+const topupActive = t => S.xamanTopup === t && S.wallet?.address === t.chat && S.xamanMain === t.main;
+
+async function checkTopup() {
+  const t = S.xamanTopup;
+  if (!t || !topupActive(t) || topupChecking === t) return;
+  topupChecking = t;
+  try {
+    let result = null, missing = false, status = '', payment = null;
+    if (!t.txid) {
+      try { result = await readXamanPayload(t.uuid); }
+      catch (err) { missing = err.status === 404; }
+    }
+    if (!topupActive(t)) return;
+    const meta = result?.meta || {};
+    const txid = t.txid || result?.response?.txid;
+    if (txid) {
+      if (t.txid !== txid) { t.txid = txid; saveTopup(); }
+      const tx = await rpc('tx', { transaction: txid });
+      if (tx.validated) {
+        payment = ledgerPayment({ tx: tx.tx || tx.tx_json || tx, hash: tx.hash || txid, meta: tx.meta, validated: true });
+        status = payment && payment.from === t.main && payment.to === t.chat && payment.drops === t.drops ? 'success' : 'failed';
+      } else if (tx.error === 'txnNotFound' && Date.now() - t.createdAt > 30 * 60 * 1000) status = 'expired';
+    } else {
+      const r = await rpc('account_tx', {
+        account: t.chat, ledger_index_min: -1, ledger_index_max: -1, limit: 20, forward: false,
+      }).catch(() => ({}));
+      for (const entry of r.transactions || []) {
+        const p = entry.validated === true && ledgerPayment(entry);
+        if (p && p.from === t.main && p.to === t.chat && p.drops === t.drops && !t.known.has(p.txHash) &&
+            (p.date + RIPPLE_EPOCH) * 1000 >= t.createdAt - 120000) {
+          payment = p;
+          break;
+        }
+      }
+      if (meta.cancelled || (meta.resolved && !meta.signed)) status = 'rejected';
+      else if (payment) status = 'success';
+      else if ((meta.expired && !meta.signed) || missing) status = 'expired';
+    }
+    if (!status || !topupActive(t)) return;
+    const ai = await rpc('account_info', { account: t.chat, ledger_index: 'validated' }).catch(() => null);
+    if (!topupActive(t)) return;
+    if (ai?.account_data) {
+      S.activated = true;
+      S.balanceDrops = Number(ai.account_data.Balance || 0);
+    }
+    forgetTopup();
+    const cache = S.historyCache;
+    if (status === 'success' && cache && !(cache.payments || []).some(p => p.txHash === payment.txHash))
+      cache.payments = [...(cache.payments || []), payment];
+    document.getElementById('copy-toast')?.remove();
+    clearTimeout(topupToastTimer);
+    const toast = document.createElement('div');
+    toast.id = 'copy-toast';
+    toast.setAttribute('role', 'status');
+    toast.style.width = 'max-content';
+    toast.style.maxWidth = '90%';
+    toast.textContent = status === 'success' ? 'Top-up of ' + xah(payment.drops) + ' XAH received ✓' :
+      status === 'rejected' ? 'Top-up rejected in Xaman.' :
+      status === 'expired' ? 'Top-up request expired.' : 'Top-up failed on Xahau. You can try again.';
+    document.body.appendChild(toast);
+    topupToastTimer = setTimeout(() => toast.remove(), 5000);
+    render(true);
+    if (status === 'success' || !ai) requestLiveSync(false);
+  } catch (err) {
+    console.warn('Could not check top-up status', err);
+  } finally {
+    if (topupChecking === t) topupChecking = null;
+  }
+}
+setInterval(checkTopup, 3000);
+for (const event of ['focus', 'pageshow', 'online', 'visibilitychange']) window.addEventListener(event, checkTopup);
+
 function xamanTopupHtml(label) {
+  return '<div data-live="xaman-topup">' + xamanTopupContent(label) + '</div>';
+}
+function xamanTopupContent(label) {
   const ready = S.xamanTopup && S.xamanTopup.chat === S.wallet?.address ? S.xamanTopup : null;
   if (ready) return '<a class="btn xaman" id="xaman-topup-link" style="margin-top:14px;text-decoration:none" target="_blank" rel="noopener" href="' + esc(ready.url) + '">Confirm ' + esc(xah(ready.drops || 1500000)) + ' XAH top-up in Xaman</a>' +
     '<div class="hint">Payment from your main wallet on ' + NETWORK_NAME + '.</div>' +
@@ -4655,7 +4747,7 @@ document.addEventListener('click', async e => {
     }
     if (e.target.closest('#btn-xaman-topup-change')) {
       S.xamanTopupChoice = { chat: S.wallet.address, amount: xah(S.xamanTopup?.drops || 1000000), error: '' };
-      S.xamanTopup = null;
+      clearTopup();
       render();
       return;
     }
@@ -4691,19 +4783,24 @@ document.addEventListener('click', async e => {
         return;
       }
     }
+    if (topupCreating) return;
+    topupCreating = true;
     b.disabled = true;
+    const main = S.xamanMain;
     const known = new Set((S.historyCache?.payments || []).filter(isOwnTopup).map(p => p.txHash));
     try {
-      requireXamanAuth(S.xamanMain);
+      requireXamanAuth(main);
+      const createdAt = Date.now();
       const payload = await createXamanPayload({
         TransactionType: 'Payment', Destination: w.address, Amount: String(drops), NetworkID: NETWORK_ID,
-      }, 'Top up your Orbit Chat wallet with ' + xah(drops) + ' XAH on ' + NETWORK_NAME + '');
-      if (S.wallet !== w) return;
-      S.xamanTopup = { chat: w.address, url: xamanLink(payload), drops, known };
+      }, 'Top up your Orbit Chat wallet with ' + xah(drops) + ' XAH on ' + NETWORK_NAME);
+      if (S.wallet !== w || S.xamanMain !== main) return;
+      S.xamanTopup = { chat: w.address, main, uuid: payload.uuid, url: xamanLink(payload), drops, known, createdAt };
       S.xamanTopupChoice = null;
+      saveTopup();
       render();
     } catch (err) { setStatus(err.message || String(err), true); }
-    finally { b.disabled = false; }
+    finally { topupCreating = false; b.disabled = false; }
   }
   if (e.target.closest('#btn-xaman-reconnect')) {
     try { await startXamanSignIn(); } catch (err) { setStatus(err.message || String(err), true); }
@@ -4746,7 +4843,7 @@ function xamanWalletHtml() {
     '<div class="row"><span class="k">Main address</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(main)) + '</span></div>' +
     '<div class="row"><span class="k">Chat wallet</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(S.wallet.address)) + '</span></div>' +
     '<div class="row"><span class="k">Identity</span><span>verified via Xaman</span></div>' +
-    xamanTopupHtml('Top up chat wallet') +
+    xamanTopupHtml('Top up') +
     (withdrawalsInFlight.has(S.wallet.address)
       ? '<button type="button" class="btn secondary" id="btn-withdraw-main" style="margin-top:8px" disabled aria-busy="true"><span class="action-spinner" aria-hidden="true"></span> Sending…</button>'
       : '<button type="button" class="btn secondary" id="btn-withdraw-main" style="margin-top:8px">Withdraw to main wallet</button>') +
@@ -6005,6 +6102,7 @@ function wireEvents() {
     lsDel(SEED_KEY);
     lsDel(XAMAN_SESSION_KEY);
     clearJwt();
+    forgetTopup();
     if (addr) {
       await deleteStore(addr);
       if (pins.length) {
@@ -6035,6 +6133,7 @@ function wireEvents() {
     lsDel(SEED_KEY);
     lsDel(XAMAN_SESSION_KEY);
     clearJwt();
+    forgetTopup();
     S.xamanMain = null;
     S.xamanPendingWallet = null;
     S.xamanPendingMain = null;
@@ -6051,7 +6150,7 @@ function wireEvents() {
   on('btn-activate-logout', 'click', () => {
     if (S.pollTimer) clearInterval(S.pollTimer);
     stopLiveUpdates();
-    lsDel(SEED_KEY); lsDel(XAMAN_SESSION_KEY); clearJwt();
+    lsDel(SEED_KEY); lsDel(XAMAN_SESSION_KEY); clearJwt(); forgetTopup();
     S.wallet = null; S.id = null; S.store = null; S.modal = null; S.xamanMain = null;
     S.screen = 'login'; S.keyRegistered = false; S.activated = false;
     S.statusMsg = ''; S.errorMsg = '';

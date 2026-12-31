@@ -154,7 +154,7 @@ export async function readXamanPayload(uuid) {
     headers: { authorization: 'Bearer ' + jwt.jwt },
   });
   const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error('Could not read the Xaman sign request.');
+  if (!res.ok) throw Object.assign(new Error('Could not read the Xaman sign request.'), { status: res.status });
   return j;
 }
 
