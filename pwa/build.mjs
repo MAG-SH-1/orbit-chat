@@ -141,6 +141,10 @@ h3{font-size:17px;font-weight:600;color:#fff}
 .messages{flex:1;min-height:0;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
 .day{text-align:center;color:#8391b5;font-size:12px;margin:12px 8px;line-height:1.5}
 .day-sep{display:flex;justify-content:center;margin:12px 8px}
+.pinned-banner:not(:empty){display:flex;align-items:center;gap:6px;padding:6px 10px;background:#101c3a;border-bottom:1px solid #2c4278;flex:none}
+.pinned-open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;background:none;border:0;border-left:3px solid #8fb4ff;color:#dfe8ff;text-align:left;padding:3px 8px;cursor:pointer}
+.pinned-text{display:flex;flex-direction:column;min-width:0;font-size:12px}.pinned-text b{color:#8fb4ff}.pinned-text span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pinned-next{flex:none;background:none;border:1px solid #2c4278;border-radius:8px;color:#c5d4f5;padding:6px 8px;cursor:pointer}
 .day-sep span{background:#172445;color:#c5d4f5;border:1px solid #2c4278;border-radius:999px;padding:3px 12px;font-size:12px;line-height:1.4}
 .info{display:flex;gap:8px;align-items:flex-start;padding:9px 11px;border:1px solid #23345f;background:#0b1430cc;border-radius:12px;font-size:11px;line-height:1.45;color:#99a8ca}
 .info svg{width:15px;height:15px;color:#8fb4ff;margin-top:1px}

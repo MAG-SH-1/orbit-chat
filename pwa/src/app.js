@@ -26,7 +26,7 @@ import {
   establishPairKem, recoverPairKem, derivePairKey, pairEncrypt, pairDecrypt
 } from './crypto.js';
 import { openStore, deleteStore } from './store.js';
-import { parsePollMessage, isPollControl, computePolls, pollEligible, currentPollState, validChoices } from './polls.js';
+import { parsePollMessage, isPollControl, computePolls, pollEligible, currentPollState, validChoices, parsePinMessage, computePins } from './polls.js';
 import {
   sealArchive, openArchive, sealPairKem, openPairKem,
   sealDeletion, openDeletion, sealGroupRestore, openDeletionMarker, createBackup, readBackup
@@ -1582,7 +1582,7 @@ function unreadCount(addr) {
   let n = 0;
   for (const m of timelineMessages()) {
     if (m.peerAddr !== addr || m.out) continue;
-    if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from) || isPollControl(m))) continue;
+    if (m.isGroup && (S.hiddenUsers[m.from] || isGroupBanned(grp, m.from) || isPollControl(m) || parsePinMessage(m))) continue;
     const read = m.originalPeerAddr ? laterPos(mark, S.readMarkers[m.originalPeerAddr]) : mark;
     if (beforePos([m.ledger || 0, m.index || 0], read) > 0) n++;
   }
@@ -2382,7 +2382,7 @@ function getConversationList() {
     if (groupUnavailable(grp)) continue;
     let last = null;
     for (const m of S.messages) {
-      if (m.isGroup && m.peerAddr === grp.addr && !S.hiddenUsers[m.from] && !isGroupBanned(grp, m.from) &&
+      if (m.isGroup && m.peerAddr === grp.addr && !S.hiddenUsers[m.from] && !isGroupBanned(grp, m.from) && !parsePinMessage(m) &&
           (!last || beforePos([m.ledger || 0, m.index || 0], [last.ledger || 0, last.index || 0]) >= 0)) last = m;
     }
     const time = last?.date || 0;
@@ -4153,8 +4153,88 @@ function messageMenuItems(h) {
   const selected = messageMenuLink?.message === h ? messageMenuLink.url : links[0];
   return '<button type="button" class="btn secondary" data-copy-message="' + esc(h) + '">Copy text</button>' +
     (links.length && selected ? '<button type="button" class="btn secondary" data-copy-link="' + esc(selected) + '">Copy link</button>' : '') +
-    '<button type="button" class="btn secondary" data-reply-message="' + esc(h) + '">Reply</button>';
+    '<button type="button" class="btn secondary" data-reply-message="' + esc(h) + '">Reply</button>' + pinMenuItem(m);
 }
+
+function canPinMessages(grp) {
+  return canCreatePoll(grp);
+}
+function pinnable(grp, m) {
+  return !!grp && !!m && m.isGroup && m.peerAddr === grp.addr && !m.unavailable && !m.payment &&
+    !parsePinMessage(m) && !isPollControl(m) && !parseGroupControl(m.text);
+}
+function pinMenuItem(m) {
+  if (S.screen !== 'group' || !m) return '';
+  const grp = S.groups[S.activeGroup];
+  if (!canPinMessages(grp) || !pinnable(grp, m)) return '';
+  const pinned = computePins(grp, S.messages).some(x => x.txHash === m.txHash);
+  return '<button type="button" class="btn secondary" data-pin-message="' + esc(m.txHash) + '" data-pin-action="' + (pinned ? 'unpin' : 'pin') + '"' +
+    (S.sending ? ' disabled' : '') + '>' + (pinned ? 'Unpin' : 'Pin') + '</button>';
+}
+function visiblePins(grp) {
+  return computePins(grp, S.messages).filter(m => !S.hiddenUsers[m.from] && !isGroupBanned(grp, m.from));
+}
+function pinnedBanner(grp) {
+  if (!grp) return '';
+  const pins = visiblePins(grp);
+  if (!pins.length) return '<div data-live="pinned-messages" class="pinned-banner"></div>';
+  const saved = S.pinCycle?.[grp.addr] || 0;
+  const index = saved % pins.length;
+  const m = pins[index];
+  return '<div data-live="pinned-messages" class="pinned-banner"><button type="button" class="pinned-open" data-jump-message="' + esc(m.txHash) + '">' +
+    '<span aria-hidden="true">📌</span><span class="pinned-text"><b>Pinned message' + (pins.length > 1 ? ' ' + (index + 1) + ' of ' + pins.length : '') + '</b>' +
+    '<span>' + esc(m.out ? 'You' : peerName(m.from)) + ': ' + esc(replySnippet(m.text)) + '</span></span></button>' +
+    (pins.length > 1 ? '<button type="button" class="pinned-next" data-next-pin="' + esc(grp.addr) + '" aria-label="Next pinned message">Next ›</button>' : '') +
+    '</div>';
+}
+document.addEventListener('click', async e => {
+  if (!(e.target instanceof Element)) return;
+  const next = e.target.closest('[data-next-pin]');
+  if (next) {
+    const grp = S.groups[next.getAttribute('data-next-pin')];
+    if (!grp) return;
+    const count = visiblePins(grp).length;
+    if (!count) return;
+    S.pinCycle = { ...(S.pinCycle || {}), [grp.addr]: ((S.pinCycle?.[grp.addr] || 0) + 1) % count };
+    render(true);
+    return;
+  }
+  const b = e.target.closest('[data-pin-message]');
+  if (!b || b.disabled) return;
+  const grp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
+  const h = b.getAttribute('data-pin-message');
+  const action = b.getAttribute('data-pin-action');
+  if (!grp || !S.wallet) return;
+  S.modal = null;
+  if (!canPinMessages(grp)) {
+    setStatus('Only current group admins and moderators can pin or unpin messages.', true);
+    render();
+    return;
+  }
+  if (S.sending) { setStatus('Wait for the current message to finish sending.', true); render(); return; }
+  const w = S.wallet;
+  S.sending = true;
+  render();
+  try {
+    await refreshGroupState(grp);
+    if (S.wallet !== w) return;
+    if (!canPinMessages(grp)) throw new Error('Only current group admins and moderators can pin or unpin messages.');
+    const m = S.messages.find(x => x.txHash === h && x.isGroup && x.peerAddr === grp.addr);
+    if (!pinnable(grp, m)) throw new Error('This message cannot be pinned.');
+    const pinned = computePins(grp, S.messages).some(x => x.txHash === h);
+    if (action === 'pin' && pinned) return;
+    if (action === 'unpin' && !pinned) return;
+    await postPollMessage(grp, { _oc: action === 'unpin' ? 'unpin' : 'pin', h });
+    if (S.wallet !== w) return;
+    S.pinCycle = { ...(S.pinCycle || {}), [grp.addr]: 0 };
+    setStatus(action === 'unpin' ? 'Message unpinned ✓' : 'Message pinned ✓');
+  } catch (err) {
+    if (S.wallet === w) setStatus(String(err.message || err), true);
+  } finally {
+    S.sending = false;
+    if (S.wallet === w) render(true);
+  }
+});
 function replyBar() {
   const r = currentReply();
   if (!r) return '';
@@ -4406,7 +4486,7 @@ function currentView() {
   const activeGrp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
   const moderation = activeGrp ? ':' + Number(isGroupBanned(activeGrp, S.wallet?.address)) + Number(groupUnavailable(activeGrp)) +
     ':' + JSON.stringify([activeGrp.av || null, activeGrp.name, activeGrp.epoch, activeGrp.removedEpoch || null, activeGrp.members?.length || 0]) +
-    ':' + Number(canCreatePoll(activeGrp)) +
+    ':' + Number(canCreatePoll(activeGrp)) + (S.modal ? ':' + Number(activeGrp ? canPinMessages(activeGrp) : false) + Number(S.sending && (S.modal === 'message-menu' || S.modal === 'group-action')) : '') +
     (S.modal ? ':' + JSON.stringify([activeGrp.admins, activeGrp.mods, activeGrp.members, activeGrp.requests, activeGrp.banned, activeGrp.removedEpoch || null]) : '') : '';
   return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '') + moderation;
 }
@@ -5632,7 +5712,7 @@ function renderInner(background = false) {
     const allMsgs = S.messages.filter(m => m.isGroup && m.peerAddr === S.activeGroup && !S.hiddenUsers[m.from]);
     const bannedMsgs = allMsgs.filter(m => isGroupBanned(grp, m.from));
     const showBanned = !!S.revealBanned?.[S.activeGroup];
-    const msgs = (showBanned ? allMsgs : allMsgs.filter(m => !isGroupBanned(grp, m.from))).filter(m => !isPollControl(m));
+    const msgs = (showBanned ? allMsgs : allMsgs.filter(m => !isGroupBanned(grp, m.from))).filter(m => !isPollControl(m) && !parsePinMessage(m));
     const groupPolls = computePolls(grp, S.messages);
     const iAmBanned = isGroupBanned(grp, S.wallet.address);
     body = '<div class="chathead">' +
@@ -5642,6 +5722,7 @@ function renderInner(background = false) {
       '<div class="mono muted" style="font-size:10px;margin-top:2px">' + (grp?.isPublic ? 'Public · readable by anyone' : (grp?.members?.length || 1) + ' members · epoch #' + (grp?.epoch || 1)) + '</div></div>' +
       '<button type="button" class="hide-chat" id="btn-group-info">Info</button>' +
       '</div>' +
+      pinnedBanner(grp) +
       banner +
       (grp?.removedEpoch ? '<div class="banner err" style="margin:6px 14px">Group key was rotated to epoch #' + grp.removedEpoch + '. You do not have the new key and cannot read new messages.' +
       (!grp.isPublic && isGroupMember(grp, S.wallet.address) && !groupUnavailable(grp) ? '<div style="margin-top:8px"><button type="button" class="btn secondary" data-request-group-key="' + esc(grp.addr) + '"' +
@@ -5650,7 +5731,7 @@ function renderInner(background = false) {
       '<div class="info">' + ic('lock') + '<div>' + (grp?.isPublic
         ? 'Public group on Xahau. Its key is public and anyone can read messages. Use Info to mute or hide users locally.'
         : 'Encrypted with Signal-style Sender Keys (XChaCha20-Poly1305). Senders and times are public on Xahau.') + '</div></div>' +
-      (bannedMsgs.length ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
+      (bannedMsgs.some(m => !isPollControl(m) && !parsePinMessage(m)) ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
       ((withDaySeparators(msgs, m =>
         tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + (parsePollMessage(m) ? ' poll-bubble' : '') + (mentionsMe(grp, m) ? ' mentioned-me' : '') + '"' + ' data-message="' + esc(m.txHash) + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' + 
         (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + roleHtml(grp, m.from) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
@@ -6130,6 +6211,7 @@ function wireEvents() {
     const grp = S.groups[S.activeGroup];
     if (!txt.trim() || !grp || S.sending) return;
     if (parsePollMessage({ isGroup: true, text: txt.trim() })) { setStatus('Use the + menu to create a poll and the poll card to vote.', true); return; }
+    if (parsePinMessage({ isGroup: true, text: txt.trim() })) { setStatus('Use the message menu to pin or unpin a message.', true); return; }
     if (groupUnavailable(grp)) { setStatus('This group is deleted or unavailable.', true); return; }
     if (isGroupBanned(grp, S.wallet.address)) { setStatus('You are banned in this group. Orbit Chat blocks you from sending messages here.', true); return; }
     let mentions;

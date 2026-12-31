@@ -169,6 +169,16 @@ console.log(JSON.stringify({
   appBalance: before ? Number(before.Balance) / 1e6 : null, unfunded: need, fundEach: fundDrops / 1e6,
   fundTotal: need.length * fundDrops / 1e6, spendable: spendable / 1e6,
 }));
+let installed = false;
+let hookMarker;
+do {
+  const objects = await rpc('account_objects', { account: APP, type: 'hook', ledger_index: 'validated', ...(hookMarker ? { marker: hookMarker } : {}) });
+  if (!Array.isArray(objects.account_objects)) throw new Error('Could not check existing hooks: ' + (objects.error || 'unknown error'));
+  if (objects.account_objects.some(o => o.LedgerEntryType === 'Hook' && (o.Hooks || []).some(h => h.Hook?.HookHash || h.Hook?.Hash))) installed = true;
+  hookMarker = objects.marker;
+} while (hookMarker);
+console.log(installed ? 'hook already installed' : 'no existing hook detected');
+
 if (!execute) process.exit(0);
 
 for (const role of need) {
@@ -210,8 +220,6 @@ await setAppLoader(appWallet, loader, 'publish app loader');
 
 
 const wasm = fs.readFileSync('/workspace/lex125-msg/mvp/hook/orbit_msg.wasm');
-const hooks = await rpc('ledger_entry', { hooks: APP, ledger_index: 'validated' });
-const installed = (hooks.node?.Hooks || []).some(h => h.Hook?.HookHash);
 if (!installed) {
   await submit(appWallet, {
     TransactionType: 'SetHook',
@@ -224,7 +232,7 @@ if (!installed) {
       HookApiVersion: 0,
     }}],
   }, 'install hook');
-} else console.log('hook already installed');
+}
 
 // Public group. Do not blackhole the group account.
 const group = accounts.group;

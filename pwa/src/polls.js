@@ -136,3 +136,49 @@ export function computePolls(grp, messages, now = Math.floor(Date.now() / 1000))
   }
   return polls;
 }
+
+const pinParsed = new Map();
+export function parsePinMessage(m) {
+  if (!m?.isGroup || m.unavailable || typeof m.text !== 'string' || !m.text.startsWith('{')) return null;
+  if (pinParsed.has(m.text)) return pinParsed.get(m.text);
+  let result = null;
+  try {
+    const o = JSON.parse(m.text);
+    if (o && (o._oc === 'pin' || o._oc === 'unpin')) {
+      result = { _oc: o._oc, h: typeof o.h === 'string' ? o.h.toUpperCase() : '', invalid: typeof o.h !== 'string' || !HASH.test(o.h) };
+    }
+  } catch {}
+  if (pinParsed.size > 5000) pinParsed.clear();
+  pinParsed.set(m.text, result);
+  return result;
+}
+
+export function computePins(grp, messages) {
+  if (!grp) return [];
+  const all = new Map();
+  const controls = [];
+  for (const m of messages || []) {
+    if (!m.isGroup || m.peerAddr !== grp.addr || !m.txHash) continue;
+    all.set(m.txHash.toUpperCase(), m);
+    if (parsePinMessage(m)) controls.push(m);
+  }
+  controls.sort((a, b) => cmp([a.ledger || 0, a.index || 0], [b.ledger || 0, b.index || 0]));
+  const pins = new Map();
+  const seen = new Set();
+  for (const m of controls) {
+    if (seen.has(m.txHash)) continue;
+    seen.add(m.txHash);
+    const p = parsePinMessage(m);
+    if (p.invalid || !m.ledger) continue;
+    const at = [m.ledger || 0, m.index || 0];
+    const target = all.get(p.h);
+    if (!target || cmp([target.ledger || 0, target.index || 0], at) >= 0) continue;
+    const s = stateAt(grp, at);
+    if (s.closed || !['admin', 'moderator'].includes(role(s, m.from, at))) continue;
+    if (p._oc === 'pin') {
+      if (target.unavailable || target.payment || parsePinMessage(target) || isPollControl(target)) continue;
+      if (!pins.has(p.h)) pins.set(p.h, target);
+    } else pins.delete(p.h);
+  }
+  return [...pins.values()].reverse();
+}
