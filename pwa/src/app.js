@@ -1,4 +1,4 @@
-import { NETWORK_NAME, storageKey } from './network.js';
+import { IS_MAINNET, NETWORK_NAME, storageKey } from './network.js';
 import {
   APP_ACCOUNT, NETWORK_ID, RPC_WS, generateWallet, walletFromSeed, isValidAddress,
   decodeAddress, encodeAddress, utf8, fromUtf8, toHex, fromHex, toB64, fromB64,
@@ -2214,7 +2214,7 @@ async function importHistory(file) {
 }
 
 function downloadKeyBackup() {
-  if (!S.wallet) return;
+  if (IS_MAINNET || !S.wallet) return;
   const txt = [
     'Orbit Chat — ' + NETWORK_NAME + ' Encrypted Messenger',
     'Address: ' + S.wallet.address,
@@ -4377,14 +4377,18 @@ function renderModal() {
   if (S.modal === 'logout-confirm') {
     const xaman = !!S.xamanMain;
     return '<div class="modal-bg"><div class="modal"><h3>Log out</h3>' +
-      (xaman
+      (IS_MAINNET
+        ? (xaman
+          ? '<p class="small" style="margin:10px 0">You can sign in again with Xaman and your chat password to restore your chat wallet from its encrypted copy on the ledger.</p>'
+          : '<p class="small warn-text" style="margin:10px 0">This older wallet exists only on this device and has no encrypted copy on the ledger. If you log out, you lose access to it and its messages. Move any remaining funds first.</p>')
+        : xaman
         ? '<p class="small" style="margin:10px 0">You can sign in again with Xaman + your chat password.</p>'
         : '<p class="small warn-text" style="margin:10px 0">Save your key first, or you lose access.</p>' +
           (S.logoutShowKey && S.wallet?.seed ? '<div class="card"><div class="muted small">Secret Key (sEd…)</div><div class="mono" style="margin-top:4px;word-break:break-all;color:#ffd166">' + esc(S.wallet.seed) + '</div></div>' : '<button type="button" class="btn secondary" id="btn-logout-show-key" style="margin-top:4px">Show key</button>')) +
       '<div style="display:flex;gap:8px;margin-top:12px"><button type="button" class="btn secondary" data-close-modal="1">Cancel</button>' +
       '<button type="button" class="btn key" id="btn-confirm-logout">Log out</button></div></div></div>';
   }
-  if (S.modal === 'key') {
+  if (!IS_MAINNET && S.modal === 'key') {
     return '<div class="modal-bg" data-close-modal="1"><div class="modal">' +
       '<h3>Your Wallet Key</h3>' +
       '<p class="small muted" style="margin:8px 0 12px">Your key never leaves this device. Save it now — if you lose it, your wallet and messages cannot be recovered.</p>' +
@@ -5608,15 +5612,17 @@ function renderInner(background = false) {
   } else if (S.screen === 'login') {
     body = '<div class="content">' +
       '<div class="brand">Orbit Chat</div>' +
-      '<div class="sub">One messenger on ' + NETWORK_NAME + '. Your own key.</div>' +
+      '<div class="sub">' + (IS_MAINNET ? 'One messenger on ' + NETWORK_NAME + '.' : 'One messenger on ' + NETWORK_NAME + '. Your own key.') + '</div>' +
       '<div class="hero"><i class="dot"></i>' + ic('lock') + '</div>' +
       '<h1 class="center">Private messages.<br>One shared app.</h1>' +
-      '<p class="center muted small" style="margin:10px 8px 18px">A shared on-ledger app.<br>Use your own wallet key.</p>' +
+      '<p class="center muted small" style="margin:10px 8px 18px">A shared on-ledger app.<br>' + (IS_MAINNET ? 'End-to-end encrypted messages.' : 'Use your own wallet key.') + '</p>' +
       banner +
       (xamanConfigured()
         ? '<button class="btn xaman" id="btn-xaman-signin">' + ic('wallet') + 'Sign in with Xaman</button>'
         : '<button class="btn xaman" id="btn-xaman-soon" disabled>' + ic('wallet') + 'Sign in with Xaman — coming soon</button>') +
-      '<div class="hint">Your main Xahau address becomes your identity. The app never sees the main key.</div>' +
+      (IS_MAINNET
+        ? '<div class="hint">Your main wallet key never leaves Xaman</div><div class="spacer"></div>'
+        : '<div class="hint">Your main Xahau address becomes your identity. The app never sees the main key.</div>' +
       '<div class="or">or</div>' +
       '<button class="btn" id="btn-create">' + ic('plus') + 'Create wallet</button>' +
       '<div class="hint">Generates a new sEd… key in your browser</div>' +
@@ -5624,7 +5630,7 @@ function renderInner(background = false) {
       '<input class="input" id="inp-seed" placeholder="Paste your sEd… wallet key" autocomplete="off">' +
       '<button class="btn secondary" id="btn-import" style="margin-top:8px;min-height:42px;padding:9px">Enter my key</button>' +
       '<div class="spacer"></div>' +
-      '<div class="save"><div class="txt">After creating your wallet,<br>save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
+      '<div class="save"><div class="txt">After creating your wallet,<br>save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>') +
       '<button class="help-link" id="btn-help">How it works</button>' +
       '</div>';
   } else if (S.screen === 'activate') {
@@ -5650,7 +5656,7 @@ function renderInner(background = false) {
       (S.xamanMain ? '<button type="button" class="btn secondary" id="btn-activate-logout" style="margin-top:14px">Switch wallet</button>' : '') +
       '<div class="hint">or send 1.5 XAH manually to the address above</div>' +
       '<div class="spacer"></div>' +
-      (S.xamanMain ? '<div class="save"><div class="txt">🔐 Protected by password + Xaman</div></div>' : ('<div class="save"><div class="txt">Save your key before adding funds.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
+      (S.xamanMain ? '<div class="save"><div class="txt">🔐 Protected by password + Xaman</div></div>' : IS_MAINNET ? '' : ('<div class="save"><div class="txt">Save your key before adding funds.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
       '<p class="note" style="margin-top:10px">Chats open automatically when your payment is confirmed on Xahau.</p>' +
       '</div>';
   } else if (S.screen === 'register') {
@@ -5667,7 +5673,7 @@ function renderInner(background = false) {
       '<p class="small muted" style="margin:8px 0 16px">Anyone can see this nickname. Up to 24 bytes: A–Z, 0–9, spaces, _ or -. Nicknames are not unique; the last two characters of your address are added.</p>' +
       '<button class="btn" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Register') + '</button>' +
       '</form><div class="spacer"></div>' +
-      (S.xamanMain ? '<div class="save" style="margin-top:14px"><div class="txt">🔐 Protected by password + Xaman</div></div>' : ('<div class="save" style="margin-top:14px"><div class="txt">Save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
+      (S.xamanMain ? '<div class="save" style="margin-top:14px"><div class="txt">🔐 Protected by password + Xaman</div></div>' : IS_MAINNET ? '' : ('<div class="save" style="margin-top:14px"><div class="txt">Save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>')) +
       '</div>';
   } else if (S.screen === 'chats') {
     const convos = getConversationList();
@@ -5675,7 +5681,7 @@ function renderInner(background = false) {
       '<div class="top"><div class="top-title"><div class="brand" style="text-align:left;margin:0">Orbit Chat</div><div class="sub" style="text-align:left">' + NETWORK_NAME + ' · ' + (S.keyRegistered ? 'Encrypted ✓' : 'Registering keys…') + '</div></div>' +
       '<div class="top-btns"><button class="btn newchat-btn" id="btn-new-chat">+ Chat</button><button class="btn secondary newchat-btn" id="btn-new-group">+ Group</button></div></div>' +
       '<div class="me"><div data-live="me"><div class="mono">' + esc(publicName(S.wallet.address, shortAddr(S.wallet.address))) + '</div><div class="muted" style="font-size:10.5px;margin-top:3px">Balance ' + fmtXah(S.balanceDrops) + ' XAH</div></div>' +
-      (S.xamanMain ? '<span class="small" style="color:#86efac">🔐 Protected by password + Xaman</span>' : ('<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button>')) + '</div>' +
+      (S.xamanMain ? '<span class="small" style="color:#86efac">🔐 Protected by password + Xaman</span>' : IS_MAINNET ? '' : ('<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button>')) + '</div>' +
       banner +
       '<div class="searchbox">' + ic('search') + '<input id="inp-search" placeholder="Search nickname or wallet address" autocomplete="off" value="' + esc(S.search) + '"></div>' +
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
@@ -5709,27 +5715,27 @@ function renderInner(background = false) {
       '<div class="card history-card" style="margin-top:12px">' +
       '<h3>Security &amp; History Mode</h3>' +
       '<label class="toggle"><span>Enhanced security (forward secrecy)</span><input type="checkbox" id="enhanced-security" role="switch" ' + (S.enhancedSecurity ? 'checked' : '') + '></label>' +
-      '<p class="small muted">Default (OFF): Saved history. 1:1 messages use a static pair key (X25519 + one-time ML-KEM-768), encrypted once, so both sides can read full history and group invites on any device with just their wallet key.</p>' +
+      '<p class="small muted">Default (OFF): Saved history. 1:1 messages use a static pair key (X25519 + one-time ML-KEM-768), encrypted once, ' + (IS_MAINNET ? 'so both sides can read full history and group invites on any device after signing in with Xaman and entering their chat password.' : '' + (IS_MAINNET ? 'so both sides can read full history and group invites on any device after signing in with Xaman and entering their chat password.' : 'so both sides can read full history and group invites on any device with just their wallet key.') + '') + '</p>' +
       '<p class="small muted">When ON: Enhanced security uses Signal Double Ratchet with no ledger archive. Old messages and private group invites cannot be read on a new device, even by you.</p>' +
       '<p class="small muted">Restored at login from your latest sent message. Changing this switch is free; your next sent message records it on the ledger.</p>' +
-      '<p class="small warn-text">Warning: in default Saved history mode, anyone who steals your wallet key can read your saved 1:1 and group history permanently.</p>' +
+      '<p class="small warn-text">Warning: in default Saved history mode, ' + (IS_MAINNET ? 'anyone who gains access to your decrypted chat wallet can read' : '' + (IS_MAINNET ? 'anyone who gains access to your decrypted chat wallet can read' : 'anyone who steals your wallet key can read') + '') + ' your saved 1:1 and group history permanently.</p>' +
       '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn secondary" id="btn-export-history">Export history</button><button class="btn secondary" id="btn-import-history">Import history</button></div>' +
       '<input type="file" id="history-file" accept=".json,application/json" hidden>' +
-      '<p class="small muted" style="margin-top:8px">Moves all sent and received messages on this device, plus encryption state and hidden chats, in a file only your wallet key can open.</p>' +
+      '<p class="small muted" style="margin-top:8px">Moves all sent and received messages on this device, plus encryption state and hidden chats, ' + (IS_MAINNET ? 'in an encrypted file that only your chat wallet can open.' : '' + (IS_MAINNET ? 'in an encrypted file that only your chat wallet can open.' : 'in a file only your wallet key can open.') + '') + '</p>' +
       '<p class="small muted">After exporting, stop chatting on this device and import the latest file on the new one. Using the same chats on two devices can break decryption.</p>' +
       '</div>' +
-      (S.xamanMain ? '<div>🔐 Protected by password + Xaman</div>' : ('<button class="btn key" id="btn-key-modal" style="margin-top:14px">' + ic('key') + 'Key (save it!)</button>')) +
+      (S.xamanMain ? '<div>🔐 Protected by password + Xaman</div>' : IS_MAINNET ? '' : ('<button class="btn key" id="btn-key-modal" style="margin-top:14px">' + ic('key') + 'Key (save it!)</button>')) +
       '<button type="button" class="btn secondary" id="btn-account-logout" style="margin-top:14px;color:#ff8a8a;border-color:#5b2323">Log out</button>' +
       '<div class="spacer"></div>' +
       '<p class="note">App Hook: ' + esc(APP_ACCOUNT) + '<br>Double Ratchet state is kept in IndexedDB on this device for forward secrecy.</p>' +
       '</div>' + renderNav('wallet');
   } else if (S.screen === 'help') {
     const sections = [
-      ['Your wallet and key', 'Your wallet key is created here. Save a backup with Key (save it!). A lost key cannot be restored; anyone with your key can use your wallet.'],
+      ['Your wallet and key', '' + (IS_MAINNET ? 'Sign in with Xaman. Your main wallet key never leaves Xaman. A separate chat wallet is created in your browser and protected by your chat password. An encrypted copy is stored on the ledger, so you can restore it on another device with Xaman and your chat password. Keep your chat password safe.' : '' + (IS_MAINNET ? 'Sign in with Xaman. Your main wallet key never leaves Xaman. A separate chat wallet is created in your browser and protected by your chat password. An encrypted copy is stored on the ledger, so you can restore it on another device with Xaman and your chat password. Keep your chat password safe.' : 'Your wallet key is created here. Save a backup with Key (save it!). A lost key cannot be restored; anyone with your key can use your wallet.') + '') + ''],
       ['Activation', 'Send XAH on ' + NETWORK_NAME + ' to activate a new wallet (recommended: 1.5 XAH; 1 XAH stays locked as reserve). Then publish your public encryption keys, which costs a transaction fee, so others can write to you.'],
-      ['What is public', 'Xahau shows the sender, recipient, time, fee and size of every transaction. Message text is encrypted. Only you and the recipient can read it, unless your wallet key or a device holding the messages is compromised.'],
+      ['What is public', 'Xahau shows the sender, recipient, time, fee and size of every transaction. Message text is encrypted. Only you and the recipient can read it, ' + (IS_MAINNET ? 'unless your chat wallet or a device holding the messages is compromised.' : '' + (IS_MAINNET ? 'unless your chat wallet or a device holding the messages is compromised.' : 'unless your wallet key or a device holding the messages is compromised.') + '') + ''],
       ['Why older messages may be missing', 'The app changes encryption keys during a conversation and deletes old keys. Messages already decrypted are stored on that device. A new device discovers your chats automatically and shows a placeholder for messages it cannot decrypt. Messages received through the app account before direct delivery are available only if saved on that device or imported. Inside the xahauwin preview, browser storage may be unavailable; messages and encryption state may then be lost when the page closes.'],
-      ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history. Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
+      ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. ' + (IS_MAINNET ? 'Both sender and recipient can read full history on any device after signing in with Xaman and entering their chat password. Warning: a compromised chat wallet reveals all saved history.' : '' + (IS_MAINNET ? 'Both sender and recipient can read full history on any device after signing in with Xaman and entering their chat password. Warning: a compromised chat wallet reveals all saved history.' : 'Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history.') + '') + ' Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
       ['Groups', 'Each group is its own Xahau account (~1 XAH permanently locked reserve) that is blackholed right after creation so nobody controls it. Group messages use Signal-style Sender Keys (XChaCha20-Poly1305) ratcheted per sender. When an admin removes a member, the group secret rotates to a new epoch and is redistributed to remaining members via 1:1 messages; removed members cannot read new messages. Public groups publish their key in the catalog and are readable by anyone. Invite links and QR codes contain the group key in the URL fragment; anyone with the link can join and read. Messages cannot be deleted from the ledger; Mute and Hide user are local to your device.'],
       ['Group roles', ROLE_HELP + ' Only admins can change roles. Changing a role does not rotate the key or remove existing keys. Orbit Chat verifies the signer of every group change and ignores unauthorized changes. If a private group key is missing, tap Request key; a current admin or moderator who has the newest key can tap Send key on the request card in your direct chat. Only current members who are not banned can request a key. Each request or reply costs a normal message fee.'],
       ['Group polls', "Admins and moderators can create a poll from the + menu beside the group message field or beside a message. A poll has a question, 2\u201310 options, a deadline, and single or multiple choice. The poll, votes and closure are group messages; in private groups they are encrypted with the group key. Each vote costs a normal group message fee. You can change your vote before the deadline; only your latest vote counts. In private groups only current members can vote. Public groups are open to everyone who is not banned. Votes from non-members, banned users and votes at or after the deadline are ignored. Anyone who can read the group can see the results and who voted for each option. Only an admin can close a poll early. When the deadline passes, the poll shows Closed with final results."],
@@ -5739,7 +5745,7 @@ function renderInner(background = false) {
       ['Pinned chats', 'The official Orbit Chat general chat stays at the top unless you hide it. Unhiding it returns it to the top. To pin another chat or group, long-press or right-click its row and choose Pin, or tap its pin button. Pinned chats follow Orbit Chat in the order you pinned them. Pins are saved only on this device and cost nothing.'],
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
-      ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. Import the file or paste the data on another device with the same wallet key; the embedded xahauwin page uses copy and paste. Export and import are free.'],
+      ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. ' + (IS_MAINNET ? 'Import the file or paste the data on another device signed in to the same chat wallet with Xaman and your chat password;' : '' + (IS_MAINNET ? 'Import the file or paste the data on another device signed in to the same chat wallet with Xaman and your chat password;' : 'Import the file or paste the data on another device with the same wallet key;') + '') + ' the embedded xahauwin page uses copy and paste. Export and import are free.'],
       ['Send XAH and tips', PAYMENT_HELP],
       ['Avatars', 'Avatars show the NFT, Gravatar or identicon you choose; if none is chosen, the app tries an owned NFT, then Gravatar, then an identicon generated from the address. If your chosen NFT is no longer yours or Gravatar is unavailable, an identicon replaces it. Loading NFT images or Gravatar contacts the server hosting the image. Changing your avatar costs one registration fee.'],
       ['Public nickname', 'Optional and non-unique. Everyone can see it with the end of your address, such as MAG·Vr. Change or remove it in Wallet & Settings by publishing a new registration. Private nicknames stay on your device unless exported. Nickname search covers recent app transactions; use a full address to find anyone else.'],
@@ -5923,25 +5929,27 @@ function wireEvents() {
   wireAvatarSettings();
   wireGroupAvatar();
   const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
-  on('btn-create', 'click', async () => {
-    try {
-      const w = await generateWallet();
-      await initWallet(w);
-    } catch (e) {
-      setStatus(e.message || String(e), true);
-    }
-  });
-  on('btn-import', 'click', async () => {
-    const val = (document.getElementById('inp-seed')?.value || '').trim();
-    try {
-      const w = await walletFromSeed(val);
-      S.errorMsg = '';
-      await initWallet(w);
-    } catch (e) {
-      setStatus(e.message || String(e), true);
-    }
-  });
-  on('btn-key-modal', 'click', () => { S.modal = 'key'; render(); });
+  if (!IS_MAINNET) {
+    on('btn-create', 'click', async () => {
+      try {
+        const w = await generateWallet();
+        await initWallet(w);
+      } catch (e) {
+        setStatus(e.message || String(e), true);
+      }
+    });
+    on('btn-import', 'click', async () => {
+      const val = (document.getElementById('inp-seed')?.value || '').trim();
+      try {
+        const w = await walletFromSeed(val);
+        S.errorMsg = '';
+        await initWallet(w);
+      } catch (e) {
+        setStatus(e.message || String(e), true);
+      }
+    });
+    on('btn-key-modal', 'click', () => { S.modal = 'key'; render(); });
+  }
   on('btn-xaman-signin', 'click', async () => {
     try { await startXamanSignIn(); }
     catch (e) { setStatus(e.message || String(e), true); }
@@ -6076,8 +6084,8 @@ function wireEvents() {
       render();
     } catch (e) { setStatus(e.message || String(e), true); }
   });
-  on('btn-copy-seed', 'click', () => { if (S.wallet) navigator.clipboard?.writeText(S.wallet.seed); setStatus('Key copied to clipboard'); });
-  on('btn-dl-seed', 'click', downloadKeyBackup);
+  if (!IS_MAINNET) on('btn-copy-seed', 'click', () => { if (S.wallet) navigator.clipboard?.writeText(S.wallet.seed); setStatus('Key copied to clipboard'); });
+  if (!IS_MAINNET) on('btn-dl-seed', 'click', downloadKeyBackup);
 
   const submitRegistration = (formId, inputId) => on(formId, 'submit', async e => {
     e.preventDefault();
@@ -6092,7 +6100,7 @@ function wireEvents() {
   submitRegistration('reg-form', 'reg-nick');
   submitRegistration('nick-form', 'wallet-nick');
   on('btn-account-logout', 'click', () => { S.logoutShowKey = false; S.modal = 'logout-confirm'; render(); });
-  on('btn-logout-show-key', 'click', () => { S.logoutShowKey = true; render(); });
+  if (!IS_MAINNET) on('btn-logout-show-key', 'click', () => { S.logoutShowKey = true; render(); });
   on('btn-confirm-logout', 'click', async () => {
     const addr = S.wallet?.address;
     const pins = [...(S.pinnedChats || [])];
@@ -6170,7 +6178,7 @@ function wireEvents() {
     S.store.put('meta', S.historySetting).catch(console.warn);
     setStatus(S.enhancedSecurity
       ? 'Enhanced security ON: next messages use Double Ratchet with no ledger archive.'
-      : 'Saved history ON (default): next messages use static pair key, readable on any device with your seed.');
+      : (IS_MAINNET ? 'Saved history ON (default): next messages use static pair key, readable on any device after signing in with Xaman and entering your chat password.' : 'Saved history ON (default): next messages use static pair key, readable on any device with your seed.'));
   });
   on('btn-new-group', 'click', () => { S.modal = 'create-group'; render(); });
   on('btn-open-catalog', 'click', () => { S.modal = 'join-group'; S.joinTab = 'catalog'; doOpenCatalog(false); });
