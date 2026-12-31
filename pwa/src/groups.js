@@ -1,3 +1,4 @@
+import { verifySender } from './chatbind.js';
 import {
   APP_ACCOUNT, BLACKHOLE_ADDR, encodeAddress, concat, generateWallet, isValidAddress,
   utf8, fromUtf8, fromHex, toHex, toB64, fromB64, rpc, walletFromSeed,
@@ -632,7 +633,7 @@ export function verifiedClose(tx, addr, admins) {
   return !!pk && verifyGroupPayload(pk, addr, st.e, closePayload(addr, st.e, tx.Account), st.sig);
 }
 
-export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = null, mentions = []) {
+export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = null, mentions = [], extraMemos = []) {
   if (grp.closed) throw new Error('This group was deleted by an admin. You cannot send messages here.');
   if (grp.left) throw new Error('You left this group. Rejoin it before sending messages.');
   if (isGroupBanned(grp, wallet.address)) throw new Error('You are banned in this group. Orbit Chat blocks you from sending messages here.');
@@ -653,7 +654,7 @@ export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = 
   const res = await submitInvoke(wallet, {
     destination: grp.addr,
     hookParameters: [{ name: utf8('OP'), value: utf8('GMSG') }],
-    memos: [{ type: utf8('OGM'), data: memoBytes }],
+    memos: [{ type: utf8('OGM'), data: memoBytes }, ...(extraMemos || [])],
   });
   return {
     res,
@@ -873,6 +874,11 @@ async function syncGroupInner(wallet, id, grp, seenTx, saveMessage, unavailableS
             msg.mkFp = dec.mkFp;
             delete msg.unavailable;
           } catch {}
+        }
+        if (tx.Account !== wallet.address) {
+          const verdict = await verifySender(tx.Account, tx, [ledger || 0, index || 0]);
+          if (!verdict.ok) { seenTx.add(h); continue; }
+          if (verdict.main) msg.linkedMain = verdict.main;
         }
         await saveMessage(msg);
         newMsgs++;

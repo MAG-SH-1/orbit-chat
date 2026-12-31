@@ -54,28 +54,41 @@ const per = 4096 - Buffer.byteLength(head + tail);
 const wallets = JSON.parse(fs.readFileSync(WF, 'utf8'));
 assert.equal(wallets.app.address, 'rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo');
 const previous = JSON.parse(fs.readFileSync('/workspace/lex125-msg/mvp/before-feed-removal/manifest.json','utf8'));
-// Use existing chunks first; every later chunk account is recorded in the wallet file.
+// Data chunks are pwac1..pwacN. The chunk list lives in the manifest account.
+// The app-account bootstrap is only a tiny pointer to that manifest, so adding
+// chunks never grows the bootstrap loader.
 let chunkLimit = 0;
 while (wallets['pwac' + (chunkLimit + 1)]) chunkLimit++;
 const parts = [];
-for (let i = 0; i < Math.min(b64.length, per * chunkLimit); i += per) parts.push(head + b64.slice(i, i + per) + tail);
-// Use any spare room in the bootstrap loader for the remaining encoded data.
-const overflow = b64.slice(per * chunkLimit);
-
-for (let i=0;i<Math.min(parts.length,previous.chunks.length);i++) assert.equal(wallets['pwac'+(i+1)]?.address, previous.chunks[i], 'Existing chunk account required');
-console.log(JSON.stringify({gzBytes:gz.length,chunks:parts.length}));
+for (let i = 0; i < b64.length; i += per) parts.push(head + b64.slice(i, i + per) + tail);
+assert.ok(parts.length <= chunkLimit, 'Not enough chunk accounts: need ' + parts.length + ', have ' + chunkLimit);
+assert.ok(wallets.manifest?.address, 'Manifest account required');
+for (let i = 0; i < Math.min(parts.length, previous.chunks.length); i++) assert.equal(wallets['pwac'+(i+1)]?.address, previous.chunks[i], 'Existing chunk account required');
+console.log(JSON.stringify({ gzBytes: gz.length, chunks: parts.length, manifest: wallets.manifest.address }));
 
 const chunkAddrs = parts.map((_, i) => wallets['pwac' + (i + 1)].address);
 const NP = parts.length;
+const hashB64 = Buffer.from(sha, 'hex').toString('base64');
+const manifestDoc = '<html><script type="application/json" id="orbit-manifest">' + JSON.stringify({
+  v: 2,
+  chunks: chunkAddrs,
+  manifest: wallets.manifest.address,
+  size: gz.length,
+  sha256: hashB64,
+  overflow: '',
+}) + '<\/script></html>';
+assert.equal(checkAppLoader(manifestDoc), 'ok', 'manifest checkAppLoader failed');
 
-let loader = `<html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#060a18;color:#ddd;text-align:center}</style><p id="s">Loading…</p><script>(async()=>{let A="${chunkAddrs.map(x=>x.slice(1)).join(' ')}".split(" "),S=document.getElementById("s"),D=new TextDecoder,N=0,P=[],G=h=>D.decode(Uint8Array.from(h.match(/../g),x=>parseInt(x,16))).slice(6,-7),U=()=>S.textContent="Loading "+N+"/${NP}…";U();let K=0;await Promise.all([0,1,2].map(async()=>{while(K<A.length){let i=K++;for(let n=0;;n++){try{let j=await(await fetch("https://xahau-test.net",{method:"POST",body:JSON.stringify({method:"ledger_entry",params:[{app_loader:"r"+A[i],ledger_index:"validated"}]}),signal:AbortSignal.timeout(8000)})).json();P[i]=G(j.result.node.AppLoader);N++;U();break}catch(e){if(n>=3)throw e;await new Promise(r=>setTimeout(r,500*(n+1)))}}}}));let B=String.fromCharCode(9,10,12,13,...Array.from({length:95},(_,i)=>i+32));let E=P.join("")+${JSON.stringify(overflow).replace(/</g, '\u003c')},b=new Uint8Array(${gz.length}),Y=0;for(let i=0;i<E.length;i+=35){let q=E.slice(i,i+35),r=0n,k=Math.min(29,b.length-Y);for(let e of q)r=r*99n+BigInt(B.indexOf(e));for(let j=k-1;j>=0;j--)b[Y++]=Number((r>>BigInt(j*8))&255n)};let d=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256",b))));if(d!="${Buffer.from(sha,'hex').toString('base64')}")throw"hash mismatch";let t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(t);document.close()})().catch(e=>{let s=document.getElementById("s");if(s)s.textContent="Error: "+e})</script></html>`;
+let loader = `<html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#060a18;color:#ddd;text-align:center}</style><p id="s">Loading…</p><script>(async()=>{const M="${wallets.manifest.address}";const H="${hashB64}";const S=document.getElementById("s");const D=new TextDecoder();const get=async a=>{for(let n=0;;n++){try{const j=await(await fetch("https://xahau-test.net",{method:"POST",body:JSON.stringify({method:"ledger_entry",params:[{app_loader:a,ledger_index:"validated"}]})})).json();return D.decode(Uint8Array.from(j.result.node.AppLoader.match(/../g),x=>parseInt(x,16)))}catch(e){if(n>=3)throw e;await new Promise(r=>setTimeout(r,500*(n+1)))}}};const mt=await get(M);const man=JSON.parse(mt.slice(mt.indexOf("{"),mt.lastIndexOf("}")+1));if(man.sha256!==H)throw"manifest mismatch";const P=[];for(let i=0;i<man.chunks.length;i++){const t=await get(man.chunks[i]);if(!t.startsWith("<html>")||!t.endsWith("</html>"))throw"bad chunk";P.push(t.slice(6,-7));S.textContent="Loading "+(i+1)+"/"+man.chunks.length}const B=String.fromCharCode(9,10,12,13,...Array.from({length:95},(_,i)=>i+32));const E=P.join("")+(man.overflow||"");const b=new Uint8Array(man.size);let Y=0;for(let i=0;i<E.length;i+=35){const q=E.slice(i,i+35);let r=0n;const k=Math.min(29,b.length-Y);for(const e of q)r=r*99n+BigInt(B.indexOf(e));for(let j=k-1;j>=0;j--)b[Y++]=Number((r>>BigInt(j*8))&255n)}const d=btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256",b))));if(d!==H)throw"hash mismatch";const t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();document.open();document.write(t);document.close()})().catch(e=>{const s=document.getElementById("s");if(s)s.textContent="Error: "+e})<\/script></html>`;
 
 const loaderScript = loader.match(/<script>([\s\S]*)<\/script>/)[1];
 const { minify: minifyLoader } = await import('/workspace/lex117/node_modules/terser/dist/bundle.min.js');
 const minLoader = await minifyLoader(loaderScript, { compress: { passes: 2 }, mangle: true });
 loader = loader.replace(loaderScript, () => minLoader.code);
 const appVersion = html.match(/<meta name="orbit-version" content="([a-f0-9]{16})">/)?.[1];
-if (appVersion) loader = loader.replace('</html>', '<!--orbit-version:' + appVersion + '--></html>');
+if (appVersion) { const end = loader.lastIndexOf('</html>'); loader = loader.slice(0, end) + '<!--orbit-version:' + appVersion + '-->' + loader.slice(end); }
+{ const end = loader.lastIndexOf('</html>'); loader = loader.slice(0, end) + '<!--orbit-manifest:' + wallets.manifest.address + '-->' + loader.slice(end); }
+assert.ok(Buffer.byteLength(loader) < 4096, 'pointer loader too large');
 assert.equal(checkAppLoader(loader), 'ok', 'loader checkAppLoader failed');
 for (const p of parts) assert.equal(checkAppLoader(p), 'ok', 'chunk checkAppLoader failed');
 
@@ -146,6 +159,7 @@ for (let i = 0; i < NP; i++) {
   txs.push(await setAppLoader('pwac' + (i + 1), parts[i]));
 }
 // Publish bootstrap loader on the App Account itself!
+txs.push(await setAppLoader('manifest', manifestDoc));
 txs.push(await setAppLoader('app', loader));
 
 const manifest = {

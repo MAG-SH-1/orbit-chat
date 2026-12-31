@@ -223,7 +223,10 @@ function start(addr, fixed = false, reg = null) {
   return entry;
 }
 
-export function avatarHtml(addr, size = '') {
+let avatarAlias = addr => addr;
+export function setAvatarAlias(fn) { avatarAlias = fn; }
+export function avatarHtml(original, size = '') {
+  const addr = avatarAlias(original) || original;
   if (!isValidAddress(addr)) return '<div class="avatar"></div>';
   const entry = cache.get(addr) || start(addr);
   return '<div class="avatar user-avatar' + (size ? ' ' + size : '') + '" data-avatar="' + esc(addr) +

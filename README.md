@@ -2,7 +2,7 @@
 
 Orbit Chat is an end-to-end encrypted messenger for Xahau. Both the application and the encrypted messages live on the Xahau ledger; there is no separate messaging server. The browser app is a single bundled HTML page, published through xahauwin AppLoader across several chunk accounts.
 
-**Testnet:** [Open Orbit Chat](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp)
+**Testnet:** [Open Orbit Chat](https://orbitchat.cloud/) · [Also available on xahauwin](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp)
 
 This is a testnet MVP (Xahau network ID `21338`). It has not been independently security-audited and is not deployed to mainnet.
 
@@ -13,8 +13,9 @@ This is a testnet MVP (Xahau network ID `21338`). It has not been independently 
 ## Architecture
 
 ```text
-xahauwin page
-  -> AppLoader on the app account (small bootstrap loader)
+orbitchat.cloud or xahauwin page
+  -> AppLoader on the app account (small bootstrap pointer)
+  -> manifest account lists the compressed app chunks
   -> loads compressed app chunks from chunk accounts
   -> verifies SHA-256, decompresses and runs Orbit Chat
 
@@ -26,7 +27,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 32 chunks (`pwac1`–`pwac32`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores a small bootstrap loader that points to the manifest account `rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH` and contains the content hash. The manifest account lists the chunk accounts in order, so adding chunks does not grow the bootstrap loader. The loader reassembles the chunks and checks their hash. The current testnet deployment uses 36 chunks (`pwac1`–`pwac36`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -40,6 +41,7 @@ Login and polling
 | `pwa/src/app.js` | User interface, wallet login, ledger synchronization, chat management |
 | `pwa/src/crypto.js` | Saved history pair keys, hybrid handshake, Double Ratchet and group Sender Keys |
 | `pwa/src/groups.js` | Group creation, synchronization, membership and public catalog |
+| `pwa/src/xamanauth.js`, `pwa/src/chatbind.js` | Sign in with Xaman and encrypted chat-wallet bindings |
 | `pwa/src/qr.js` | SVG QR code encoder for invite links |
 | `pwa/src/archive.js` | Ledger archive, encrypted backup files, deletion markers |
 | `pwa/src/xahau.js`, `pwa/src/ripemd160.js` | Wallet derivation, transaction serialization, signing and RPC |
@@ -50,6 +52,24 @@ Login and polling
 | `hook/` | Hook source, compiler headers and deployment scripts |
 | `scripts/` | Testnet RPC helpers and AppLoader validation |
 | Root `*.py`, `test-crypto-and-codec.mjs`, `reject-live.mjs` | Tests |
+
+## Sign in with Xaman and chat wallets
+
+Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman**. This uses the OAuth 2.0 authorization-code flow with PKCE (S256) and returns to https://orbitchat.cloud/. The browser contains only the public XAMAN_API_KEY from pwa/src/xamanauth.js; the Xaman API secret is never included. Creating or importing a wallet key remains available as an alternative. On other hosts, selecting Sign in with Xaman opens orbitchat.cloud.
+
+1. The main Xahau address returned by Xaman identifies the user. Orbit Chat never receives the main wallet's key.
+2. On first use, the user chooses a password of at least eight characters. The browser creates a separate chat wallet and encrypts its key with scrypt and AES-256-GCM. The pending encrypted wallet is saved locally before Orbit Chat shows the **Sign binding in Xaman** link and QR code.
+3. The user signs one AccountSet transaction from the main address. Its OCB memo contains the chat-wallet address and the encrypted key. Once the matching binding is validated on the ledger, Orbit Chat continues automatically.
+4. The user funds the chat wallet and publishes its encryption keys. Messages are then signed by the chat wallet without Xaman prompts.
+5. On another device, the user signs in with the same Xaman account and enters the chat-wallet password to decrypt the latest binding locally.
+
+Clients accept messages claiming a linked identity only when the main address has a valid binding for that chat wallet. The latest binding replaces earlier ones, and a revocation memo disables the binding. **Forgot password: create a new chat wallet** creates a replacement and requires a new binding signature; funds already in the old chat wallet stay there.
+
+All Xaman signing requests, including binding, revocation, top-up and payments from the main wallet, use force_network XAHAUTESTNET and NetworkID 21338. To use testnets in Xaman, enable **Settings → Advanced → Developer mode**, then switch to **Xahau Testnet** with the network switcher at the top right of the home screen.
+
+**Top up chat wallet** requests a 1.5 XAH payment from the main wallet to the chat wallet. Tips and incoming payments for a linked user go to the recipient's main address. **Withdraw to main wallet** sends the chat wallet's balance above its reserve only to the linked main address. **Close chat wallet** is shown only when the network enables DeletableAccounts; otherwise the app says it is not available on this network yet. **Revoke chat wallet binding** asks the main wallet to sign a revocation.
+
+The current device keeps the active chat wallet in browser storage so the user can continue chatting. Logging out removes that local session. The encrypted binding remains public on the ledger, so use a strong password: anyone can try passwords against the encrypted data offline.
 
 ## Cryptography
 
@@ -309,14 +329,14 @@ Publishing and most tests need a local `testnet-wallets.json` in the repository 
 }
 ```
 
-Chunk roles must be consecutive (`pwac1`, `pwac2`, …), and the existing chunk accounts must match `pwa/chunks.json`. To add a chunk, add and fund the next consecutive chunk wallet yourself before republishing. The current republisher only uses accounts already listed in the wallet file; beyond that it puts any remaining data into the loader, which must still fit within 4,096 bytes. If an initial deployment needs funding for new wallets, `scripts/testnet.mjs` reads a funded `player` role from the same file.
+Chunk roles must be consecutive (`pwac1`, `pwac2`, …), and the existing chunk accounts must match the publisher's previous manifest. Add a funded `manifest` entry for the manifest account. To add a chunk, add and fund the next consecutive chunk wallet yourself before republishing. The current republisher only uses accounts already listed in the wallet file and stops if there are not enough chunk accounts. If an initial deployment needs funding for new wallets, `scripts/testnet.mjs` reads a funded `player` role from the same file.
 
 ### Update the existing testnet app
 
 ```sh
 npm run build
 node pwa/republish-stateless.mjs            # prepares the loader; submits no transactions
-node pwa/republish-stateless.mjs --execute  # writes changed chunks, then the app loader
+node pwa/republish-stateless.mjs --execute  # writes changed chunks, then the manifest, then the bootstrap loader
 ```
 
 Publishing edits the generated `pwa/loader.html` and, when executed, `pwa/manifest.json`. All publishing scripts target Xahau Testnet.
@@ -352,6 +372,8 @@ python3 live-delete-direct.py
 ```
 
 **Live test scripts submit real testnet transactions and spend test XAH.** `e2e.py` tests the local built app; the `live-*.py` scripts test the published app. Several older scripts target previous protocol versions. `live-delete-direct-resume.py` continues an interrupted `live-delete-direct.py` run and needs local result files that are not included here. `reject-live.mjs` sends a live test transaction to check hook rejection.
+
+`test-xaman-chatwallet.mjs` tests chat-wallet binding, restoration, replacement, revocation, tips and withdrawal on testnet. It submits real testnet transactions.
 
 ## Limitations
 

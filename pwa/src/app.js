@@ -4,6 +4,16 @@ import {
   bytesEq, rpc, submitInvoke, BLACKHOLE_ADDR, prepareXahPayment, submitXahPayment, checkXahPayment
 } from './xahau.js';
 import {
+  encryptChatSeed, createChatWallet, restoreChatWallet, latestBinding, forgetBindings,
+  verifySender, resolveChatForAddress, mainAddressFor, publishPointer, claimMemo,
+  withdrawToMain, closeChatWallet, deletableAccountsEnabled, bindingTxJson, revokeTxJson,
+  parseClaim, bindingsFor, latestOf, hasPointer,
+} from './chatbind.js';
+import {
+  XAMAN_API_KEY, xamanConfigured, startXamanSignIn, finishXamanSignIn, savedJwt,
+  createXamanPayload, topUpLink, clearJwt,
+} from './xamanauth.js';
+import {
   directory, publicName, latestRegistration, refreshDirectory, remember,
   registrationBlob, validateNick, history, position, param, hadFailedRegistration
 } from './directory.js';
@@ -28,11 +38,12 @@ import {
 } from './groups.js';
 import { qrSvg } from './qr.js';
 import {
-  refreshAvatars, avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
+  setAvatarAlias, refreshAvatars, avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
   ownedToken, nftImage, decodeTokenUri
 } from './avatars.js';
 
 const SEED_KEY = 'orbit_chat_seed_v1';
+const XAMAN_SESSION_KEY = 'orbit_chat_xaman_session_v1';
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
@@ -108,14 +119,26 @@ function setStatus(m, err = false) {
   render(true);
 }
 
-async function initWallet(w) {
+async function initWallet(w, xamanMain = null) {
   clearDraft('inp-seed');
   document.getElementById('inp-seed')?.removeAttribute('data-draft-key');
   S.registrationFailed = false;
   S.registering = false;
   S.wallet = w;
   S.id = deriveIdentityKeys(w.entropy);
-  lsSet(SEED_KEY, w.seed);
+  if (xamanMain) {
+    lsDel(SEED_KEY);
+    S.xamanMain = xamanMain;
+    S.xamanSignUrl = null;
+    S.xamanTopup = null;
+    identityCache.set(w.address, { chat: w.address, main: xamanMain, verified: true });
+    deletableAccountsEnabled().then(enabled => { S.deletableAccounts = enabled; if (S.screen === 'wallet') render(); }).catch(() => {});
+    lsSet(XAMAN_SESSION_KEY, JSON.stringify({ main: xamanMain, seed: w.seed }));
+  } else {
+    S.xamanMain = null;
+    lsDel(XAMAN_SESSION_KEY);
+    lsSet(SEED_KEY, w.seed);
+  }
   S.store = await openStore(w.address);
   S.sessions = {};
   for (const row of await S.store.getAll('sessions')) {
@@ -672,9 +695,12 @@ function wirePeerLinks(scope) {
     };
   }
   for (const el of scope.querySelectorAll('[data-open-peer], [data-start-peer]')) {
-    el.onclick = () => {
+    el.onclick = async () => {
       const start = el.getAttribute('data-start-peer');
-      const addr = start || el.getAttribute('data-open-peer');
+      let addr = start || el.getAttribute('data-open-peer');
+      let resolved = identityCache.get(addr);
+      if (start || !resolved) resolved = await rememberIdentity(addr);
+      if (resolved?.verified && resolved.chat) addr = resolved.chat;
       if ((start || el.hasAttribute('data-person')) && !S.sessions[addr]) {
         S.sessions[addr] = { peerAddr: addr, nickname: '', state: null, dhSteps: 0, lastTime: Math.floor(Date.now() / 1000) - RIPPLE_EPOCH };
         S.store.put('sessions', S.sessions[addr]).catch(console.warn);
@@ -866,6 +892,17 @@ async function loadPublishingAccounts() {
     if (list) {
       PUBLISHING_ACCOUNTS = list[1].split(' ').map(a => 'r' + a).filter(isValidAddress);
       publishingLoaded = true;
+      return;
+    }
+    const pointer = loader.match(/<!--orbit-manifest:(r[1-9A-HJ-NP-Za-km-z]{24,34})-->/);
+    if (pointer) {
+      const m = await rpc('ledger_entry', { app_loader: pointer[1], ledger_index: 'validated' });
+      const text = fromUtf8(fromHex(m.node?.AppLoader || ''));
+      const doc = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+      if (Array.isArray(doc.chunks)) {
+        PUBLISHING_ACCOUNTS = [pointer[1], ...doc.chunks].filter(isValidAddress);
+        publishingLoaded = true;
+      }
     }
   } catch (err) { console.warn('Could not read publishing accounts', err); }
 }
@@ -873,11 +910,17 @@ function ledgerPayment(entry) {
   const tx = entry.tx || entry.tx_json;
   const meta = entry.meta;
   const me = S.wallet?.address;
+  const main = S.xamanMain;
   if (!me || !tx || tx.TransactionType !== 'Payment' || meta?.TransactionResult !== 'tesSUCCESS' ||
       entry.validated === false || !tx.Account || !tx.Destination || tx.Account === tx.Destination) return null;
   const out = tx.Account === me;
-  if (!out && tx.Destination !== me) return null;
-  const peerAddr = out ? tx.Destination : tx.Account;
+  const incomingMain = !!main && tx.Destination === main && tx.Account !== me;
+  if (!out && tx.Destination !== me && !incomingMain) return null;
+  let peerAddr = out ? tx.Destination : tx.Account;
+  if (out) {
+    const mapped = identityCache.get(tx.Destination);
+    if (mapped?.verified && mapped.chat) peerAddr = mapped.chat;
+  }
   if (!isValidAddress(peerAddr) || peerAddr === APP_ACCOUNT || peerAddr === BLACKHOLE_ADDR ||
       PUBLISHING_ACCOUNTS.includes(peerAddr) || peerAddr === DEFAULT_GROUP.addr) return null;
   const memos = (Array.isArray(tx.Memos) ? tx.Memos : []).map(m => m?.Memo).filter(Boolean);
@@ -1111,7 +1154,7 @@ function ownMessage(entry) {
         memos.reduce((n, m) => n + (m.Memo?.MemoData?.length || 0) / 2, 0) > 1400 ||
         !parseMemo(tx)) return null;
   }
-  if (tx.Account !== S.wallet.address && toAddr !== S.wallet.address) return null;
+  if (tx.Account !== S.wallet.address && toAddr !== S.wallet.address && toAddr !== S.xamanMain) return null;
   const h = tx.hash || entry.hash;
   const [ledger, index] = position(entry);
   return {
@@ -1122,6 +1165,14 @@ function ownMessage(entry) {
 
 async function processMessage(e, senderLookups, replay = false, historical = false) {
   const w = S.wallet;
+  if (e.from !== w.address) {
+    if (S.seenTx.has(e.h) && !replay) return;
+    const verdict = await verifySender(e.from, { Memos: e.Memos || [] }, [e.ledger || 0, e.index || 0]);
+    noteIdentity(e.from, verdict);
+    if (!verdict.ok) { S.seenTx.add(e.h); return; }
+  } else if (S.xamanMain) {
+    identityCache.set(e.from, { chat: e.from, main: S.xamanMain, verified: true });
+  }
   const outgoing = e.from === w.address;
   const peerAddr = outgoing ? e.to : e.from;
   let sessRow = S.sessions[peerAddr];
@@ -1281,13 +1332,27 @@ async function readUserHistory() {
     await loadPublishingAccounts();
   if (S.wallet !== w) throw new Error('Wallet changed.');
   const paymentMap = new Map((cache.payments || []).map(p => [p.txHash, p]));
+  let mainEntries = [];
+  if (S.xamanMain) {
+    try { mainEntries = await history(S.xamanMain, { forward: true }); } catch (err) { console.warn('Could not read main wallet history', err); }
+  }
   for (const entry of own) {
     const p = ledgerPayment(entry);
     if (p && !paymentMap.has(p.txHash)) paymentMap.set(p.txHash, p);
   }
+  for (const entry of mainEntries) {
+    const p = ledgerPayment(entry);
+    if (p && !p.out && p.from !== (S.wallet?.address) && !paymentMap.has(p.txHash)) {
+      const knownIdentity = identityCache.get(p.from);
+      if (knownIdentity?.verified) p.peerAddr = knownIdentity.chat;
+      paymentMap.set(p.txHash, p);
+    }
+    const e = ownMessage(entry);
+    if (e && !known.has(e.h)) { merged.set(e.h, e); known.add(e.h); }
+  }
   const payments = [...paymentMap.values()];
   const paymentsChanged = cache.paymentsVersion !== 1 || payments.length !== (cache.payments || []).length;
-  mergeTips([...(cache.tips || []), ...own.map(ledgerTip)]);
+  mergeTips([...(cache.tips || []), ...own.map(ledgerTip), ...mainEntries.map(ledgerTip)]);
   const tipsChanged = cache.tipsVersion !== 1 || (cache.tips || []).length !== S.tips.length;
   cache.tips = [...S.tips];
   cache.tipsVersion = 1;
@@ -1368,7 +1433,7 @@ function saveReadMarkers() {
   return S.store.put('meta', { key: 'read-markers', markers: { ...S.readMarkers } });
 }
 function timelineMessages() {
-  return [...S.messages, ...paymentNotices()];
+  return [...S.messages.filter(m => m.out || !rejectedSenders.has(m.from)), ...paymentNotices()];
 }
 function latestMsgPos(addr) {
   let pos = [0, 0];
@@ -1634,6 +1699,7 @@ async function syncAll() {
     if (ai.account_data) {
       S.activated = true;
       S.balanceDrops = Number(ai.account_data.Balance || 0);
+      if (S.xamanTopup && S.xamanTopup.chat === S.wallet.address && S.screen === 'activate') S.xamanTopup = null;
       const wasWaiting = !S.keyRegistered;
       await checkMyRegistration();
        if (!S.keyRegistered) {
@@ -1653,7 +1719,10 @@ async function syncAll() {
     }
 
     const w = S.wallet;
+    if (S.xamanMain && !w.xamanPointerDone) await ensurePointer(w);
+    if (S.wallet !== w) return;
     const data = await readUserHistory();
+    await refreshIdentities(data.entries);
     // Check cached history once on devices that used the first discovery version.
     if (data.cache.entries.length && !data.cache.ratchetVersion) {
       for (const row of Object.values(S.sessions)) {
@@ -1821,6 +1890,7 @@ async function sendMessage(peerAddr, text, { internal = false, onSubmit = null }
       };
     }
 
+    if (S.xamanMain) memos.push(claimMemo(S.xamanMain));
     const memoSize = memos.reduce((n, m) => n + m.data.length, 0);
     if (memoSize > 1400) throw new Error('Message too long (' + memoSize + ' of 1400 B).');
 
@@ -2045,7 +2115,71 @@ function downloadKeyBackup() {
 
 function peerName(addr) {
   const row = S.sessions[addr];
-  return row?.nickname ? row.nickname : publicName(addr, shortAddr(addr));
+  if (row?.nickname) return row.nickname;
+  const shown = displayAddress(addr);
+  return publicName(shown, publicName(addr, shortAddr(shown)));
+}
+
+const identityCache = new Map(); // chat or main -> {chat, main, verified}
+const rejectedSenders = new Set();
+const senderMains = new Map();
+function noteIdentity(sender, verdict) {
+  if (!verdict.main) return;
+  senderMains.set(sender, verdict.main);
+  if (verdict.ok) {
+    rejectedSenders.delete(sender);
+    identityCache.set(sender, { chat: sender, main: verdict.main, verified: true });
+  } else {
+    rejectedSenders.add(sender);
+    identityCache.delete(sender);
+  }
+}
+async function refreshIdentities(entries) {
+  for (const e of entries || []) {
+    const m = e.Memos && parseClaim(e);
+    if (m && e.from !== S.wallet?.address) senderMains.set(e.from, m);
+  }
+  for (const m of S.messages || []) {
+    if (m.linkedMain && m.from !== S.wallet?.address) senderMains.set(m.from, m.linkedMain);
+  }
+  if (S.xamanMain && S.wallet) senderMains.set(S.wallet.address, S.xamanMain);
+  for (const [sender, main] of senderMains) {
+    const list = await bindingsFor(main);
+    const latest = latestOf(list);
+    const ok = !!latest && latest.op === 'bind' && latest.chat === sender;
+    noteIdentity(sender, { ok, main });
+  }
+}
+function identityOf(addr) {
+  return identityCache.get(addr) || null;
+}
+function displayAddress(addr) {
+  const id = identityOf(addr);
+  return id?.verified && id.main ? id.main : addr;
+}
+setAvatarAlias(addr => {
+  const id = identityCache.get(addr);
+  if (!id?.verified || !id.main || id.chat !== addr) return addr;
+  // Keep a nickname and avatar published by the chat wallet unless the main address has its own public profile.
+  return directory.has(id.main) ? id.main : addr;
+});
+function verifiedBadge(addr) {
+  const id = identityOf(addr);
+  if (id?.verified) return ' <span class="pill" title="verified via Xaman">verified via Xaman</span>';
+  if (S.xamanMain && addr === S.wallet?.address) return ' <span class="pill" title="verified via Xaman">verified via Xaman</span>';
+  return '';
+}
+async function rememberIdentity(addr) {
+  if (!addr || !isValidAddress(addr)) return identityOf(addr);
+  try {
+    const resolved = await resolveChatForAddress(addr);
+    identityCache.set(addr, resolved);
+    if (resolved.chat) identityCache.set(resolved.chat, resolved);
+    if (resolved.main) identityCache.set(resolved.main, resolved);
+    return resolved;
+  } catch {
+    return null;
+  }
 }
 function normalizeSearch(q) {
   return q.trim().replace(/^@/, '');
@@ -3396,6 +3530,12 @@ async function reviewPayment() {
     if (p.tip) {
       const m = S.messages.find(x => x.txHash === p.tip.message);
       if (!canTip(m) || m.from !== destination) throw new Error('Only the author of a message can receive a tip for it.');
+      await rememberIdentity(destination);
+      destination = await mainAddressFor(destination);
+    } else if (isValidAddress(destination)) {
+      await rememberIdentity(destination);
+      const resolved = identityOf(destination);
+      if (resolved?.verified && resolved.main && destination === resolved.chat) destination = resolved.main;
     }
     p.address = destination;
     p.busy = true; p.error = '';
@@ -3440,6 +3580,24 @@ async function finishPayment(p, result, w, store) {
 async function sendReviewedPayment() {
   const p = S.payment;
   if (!p || p.stage !== 'confirm' || p.busy) return;
+  if (S.xamanMain && !p.tip) {
+    try {
+      requireXamanAuth(S.xamanMain);
+      const txjson = {
+        TransactionType: 'Payment',
+        Destination: p.address,
+        Amount: String(p.drops),
+        NetworkID: 21338,
+      };
+      if (p.destinationTag != null) txjson.DestinationTag = p.destinationTag;
+      const payload = await createXamanPayload(txjson, 'Send XAH from your main wallet');
+      p.xamanUrl = payload.next?.always || ('https://xaman.app/sign/' + payload.uuid);
+      p.stage = 'xaman';
+      p.error = '';
+    } catch (err) { p.error = String(err.message || err); }
+    render();
+    return;
+  }
   if (p.quote.problem) return;
   if (p.quote.blackhole && !p.acceptedLoss) {
     p.error = 'Confirm that you understand the XAH will be lost.'; render(); return;
@@ -3543,6 +3701,10 @@ function renderPayment() {
       '" data-pay="send" ' + (sending || q.problem || (q.blackhole && !p.acceptedLoss) ? 'disabled' : '') +
       (sending ? ' aria-busy="true"' : '') + '>' +
       (sending ? '<span class="action-spinner"></span>Sending…' : 'Send ' + xah(p.drops) + ' XAH') + '</button></div>';
+  } else if (p.stage === 'xaman') {
+    body = '<h3>Confirm in Xaman</h3><p class="small muted">This payment is signed by your main wallet in Xaman.</p>' +
+      (p.xamanUrl ? '<a class="btn xaman" target="_blank" rel="noopener" href="' + esc(p.xamanUrl) + '">Open Xaman</a>' : '') +
+      '<div class="pay-buttons"><button type="button" class="btn secondary" data-pay="cancel">Close</button></div>';
   } else if (p.stage === 'success') {
     body = '<h3>' + (p.tip ? 'Tip sent ✓' : 'Payment sent ✓') + '</h3><p>Sent ' + xah(p.drops) + ' XAH to ' +
       esc(peerName(p.address)) + '.</p>' + paymentExplorer(p.hash) +
@@ -3566,7 +3728,7 @@ function renderUserProfile() {
   const grp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
   return '<div class="modal-bg" data-close-modal="1"><div class="modal"><div class="line" style="gap:10px">' +
     avatarHtml(a) + '<h3>' + esc(peerName(a)) + '</h3>' + (grp ? roleHtml(grp, a) : '') + '</div>' +
-    '<p class="mono small muted" style="word-break:break-all;margin:12px 0">' + copyAddressHtml(a, true) + '</p>' +
+    '<p class="mono small muted" style="word-break:break-all;margin:12px 0">' + copyAddressHtml(displayAddress(a), true) + verifiedBadge(a) + '</p>' +
     '<div style="display:flex;flex-direction:column;gap:8px">' +
     (a !== S.wallet.address ? '<button type="button" class="btn" data-pay-open="' + esc(a) + '">Send XAH</button>' : '') +
     '<button type="button" class="btn secondary" data-close-modal="1">Close</button></div></div></div>';
@@ -4165,6 +4327,239 @@ function applyGroupFeedback() {
     el.dataset.progress = text;
   }
 }
+
+function xamanTopupHtml(label) {
+  const ready = S.xamanTopup && S.xamanTopup.chat === S.wallet?.address ? S.xamanTopup : null;
+  if (ready) return '<a class="btn xaman" id="xaman-topup-link" style="margin-top:14px;text-decoration:none" target="_blank" rel="noopener" href="' + esc(ready.url) + '">Confirm 1.5 XAH top-up in Xaman</a>' +
+    '<div class="hint">Payment from your main wallet on Xahau Testnet.</div>';
+  return '<button type="button" class="btn xaman" data-xaman-topup="1" style="margin-top:14px">' + ic('wallet') + esc(label) + '</button>';
+}
+
+function xamanLink(payload) {
+  return payload.next?.always || ('https://xaman.app/sign/' + payload.uuid);
+}
+
+function requireXamanAuth(main) {
+  const jwt = savedJwt();
+  if (!jwt || (main && jwt.account !== main)) {
+    throw new Error('Sign in with Xaman again using the linked main wallet.');
+  }
+  return jwt;
+}
+
+let pointerPublishing = null;
+async function ensurePointer(w) {
+  const main = S.xamanMain;
+  if (!main || !w || S.sending || S.registering || pointerPublishing === w || w.xamanPointerDone) return;
+  pointerPublishing = w;
+  try {
+    if (!(await hasPointer(w.address, main))) {
+      if (S.wallet !== w || S.sending || S.registering) return;
+      await publishPointer(w, main);
+    }
+    w.xamanPointerDone = true;
+  } catch (err) {
+    console.warn('Could not publish chat wallet link', err);
+  } finally {
+    if (pointerPublishing === w) pointerPublishing = null;
+  }
+}
+
+document.addEventListener('click', async e => {
+  if (!(e.target instanceof Element)) return;
+  const b = e.target.closest('[data-xaman-topup]');
+  if (b && S.wallet && S.xamanMain && !b.disabled) {
+    b.disabled = true;
+    const w = S.wallet;
+    try {
+      requireXamanAuth(S.xamanMain);
+      const payload = await createXamanPayload({
+        TransactionType: 'Payment', Destination: w.address, Amount: '1500000', NetworkID: 21338,
+      }, 'Top up your Orbit Chat wallet on Xahau Testnet');
+      if (S.wallet !== w) return;
+      S.xamanTopup = { chat: w.address, url: xamanLink(payload) };
+      render();
+    } catch (err) { setStatus(err.message || String(err), true); }
+    finally { b.disabled = false; }
+  }
+  if (e.target.closest('#btn-xaman-reconnect')) {
+    try { await startXamanSignIn(); } catch (err) { setStatus(err.message || String(err), true); }
+  }
+});
+
+async function requestPendingBinding() {
+  const wallet = S.xamanPendingWallet;
+  const main = S.xamanPendingMain;
+  const blob = S.xamanPendingBlob;
+  if (!wallet) throw new Error('Create the chat wallet first.');
+  requireXamanAuth(main);
+  const payload = await createXamanPayload(bindingTxJson(wallet.address, blob), 'Bind this Orbit Chat wallet to your main address');
+  if (S.xamanPendingWallet !== wallet || S.xamanPendingMain !== main || S.screen !== 'xaman-create') return;
+  S.xamanSignUrl = xamanLink(payload);
+  savePendingBinding({ main, chat: wallet.address, blob, url: S.xamanSignUrl });
+  S.errorMsg = '';
+  S.statusMsg = 'Open Xaman and sign the binding transaction.';
+  render();
+}
+
+function xamanWalletHtml() {
+  const main = S.xamanMain;
+  const closeNote = S.deletableAccounts === false
+    ? '<p class="small warn-text" style="margin-top:8px">Close chat wallet: not available on this network yet.</p>'
+    : '<button type="button" class="btn secondary" id="btn-close-chat" style="margin-top:8px">Close chat wallet</button>';
+  return '<div class="card" style="margin-top:12px">' +
+    '<div class="row"><span class="k">Main address</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(main)) + '</span></div>' +
+    '<div class="row"><span class="k">Chat wallet</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(S.wallet.address)) + '</span></div>' +
+    '<div class="row"><span class="k">Identity</span><span>verified via Xaman</span></div>' +
+    xamanTopupHtml('Top up chat wallet') +
+    '<button type="button" class="btn secondary" id="btn-withdraw-main" style="margin-top:8px">Withdraw to main wallet</button>' +
+    closeNote +
+    '<button type="button" class="btn secondary" id="btn-revoke-binding" style="margin-top:8px">Revoke chat wallet binding</button>' +
+    (S.xamanRevoke?.main === main ? '<a class="btn xaman" style="margin-top:8px;text-decoration:none" href="' + esc(S.xamanRevoke.url) + '" target="_blank" rel="noopener">Sign revocation in Xaman</a>' : '') +
+    (!savedJwt() || savedJwt().account !== main ? '<button type="button" class="btn xaman" id="btn-xaman-reconnect" style="margin-top:8px">Sign in with Xaman again</button>' : '') +
+    '</div>';
+}
+
+const XAMAN_PENDING_KEY = 'orbit_chat_xaman_pending_v1';
+let bindingWatch = null;
+let bindingCheckImmediate = null;
+
+function readPendingBinding() {
+  try {
+    const p = JSON.parse(lsGet(XAMAN_PENDING_KEY) || 'null');
+    return p && p.main && p.chat && p.blob ? p : null;
+  } catch { return null; }
+}
+function savePendingBinding(record) {
+  localStorage.setItem(XAMAN_PENDING_KEY, JSON.stringify(record));
+}
+function stopBindingWatch() {
+  if (bindingWatch) clearInterval(bindingWatch);
+  bindingWatch = null;
+  bindingCheckImmediate = null;
+}
+function clearPendingBinding() {
+  stopBindingWatch();
+  lsDel(XAMAN_PENDING_KEY);
+  S.xamanPendingWallet = null;
+  S.xamanPendingBlob = null;
+  S.xamanSignUrl = null;
+}
+function pendingMatches(latest, main, wallet) {
+  return !!wallet && latest?.op === 'bind' && latest.main === main &&
+    latest.chat === wallet.address && latest.blob === S.xamanPendingBlob;
+}
+function watchPendingBinding(main, wallet) {
+  stopBindingWatch();
+  let busy = false;
+  bindingCheckImmediate = async () => {
+    if (S.screen !== 'xaman-create' || S.xamanPendingWallet !== wallet || S.xamanPendingMain !== main) return;
+    if (busy) return;
+    busy = true;
+    try {
+      const latest = await latestBinding(main);
+      if (pendingMatches(latest, main, wallet) && S.screen === 'xaman-create' &&
+          S.xamanPendingWallet === wallet && S.xamanPendingMain === main) {
+        stopBindingWatch();
+        await finishBinding(wallet, main);
+      }
+    } catch (err) { console.warn('Could not check binding', err); }
+    finally { busy = false; }
+  };
+  bindingWatch = setInterval(() => { if (bindingCheckImmediate) bindingCheckImmediate(); }, 4000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && bindingCheckImmediate) bindingCheckImmediate();
+});
+async function finishBinding(wallet, main) {
+  if (S.xamanFinishing) return;
+  S.xamanFinishing = true;
+  try {
+    const latest = await latestBinding(main);
+    if (!pendingMatches(latest, main, wallet)) throw new Error('The latest validated binding does not match this chat wallet.');
+    clearPendingBinding();
+    clearDraft('xaman-pass');
+    clearDraft('xaman-pass2');
+    forgetBindings(main);
+    S.errorMsg = '';
+    S.statusMsg = '';
+    S.xamanPendingMain = null;
+    await initWallet(wallet, main);
+  } finally { S.xamanFinishing = false; }
+}
+
+async function resumePendingBinding() {
+  const p = readPendingBinding();
+  if (!p) return false;
+  const jwt = savedJwt();
+  if (!jwt || jwt.account !== p.main) return false;
+  S.xamanPendingMain = p.main;
+  S.xamanPendingBlob = p.blob;
+  S.xamanPendingWallet = null;
+  S.xamanSignUrl = p.url || null;
+  S.screen = 'xaman-create';
+  try {
+    const latest = await latestBinding(p.main);
+    if (latest?.op === 'bind' && latest.chat === p.chat && latest.blob === p.blob) {
+      S.screen = 'xaman-restore';
+    } else {
+      S.statusMsg = p.url ? 'Open Xaman and sign the binding transaction.' : '';
+      // Watch the ledger even though the decrypted wallet is held only in memory.
+      stopBindingWatch();
+      bindingCheckImmediate = async () => {
+        if (S.screen !== 'xaman-create' || S.xamanPendingMain !== p.main || S.xamanPendingWallet) return;
+        const current = await latestBinding(p.main);
+        if (current?.op === 'bind' && current.chat === p.chat && current.blob === p.blob &&
+            S.screen === 'xaman-create' && !S.xamanPendingWallet) {
+          stopBindingWatch();
+          S.statusMsg = 'Binding confirmed. Enter your password to open Orbit Chat.';
+          S.screen = 'xaman-restore';
+          render();
+        }
+      };
+      bindingWatch = setInterval(() => { if (bindingCheckImmediate) bindingCheckImmediate().catch(console.warn); }, 4000);
+    }
+  } catch (err) { console.warn('Could not resume binding', err); }
+  render();
+  return true;
+}
+
+function xamanSetupHtml(banner) {
+  const main = S.xamanPendingMain || '';
+  if (S.screen === 'xaman-restore') {
+    return '<div class="content"><div class="brand">Orbit Chat</div><div class="sub">Xahau Testnet · Sign in with Xaman</div>' + banner +
+      '<div class="card"><div class="row"><span class="k">Main address</span><span class="mono">' + esc(shortAddr(main)) + '</span></div></div>' +
+      '<label class="label-field" for="xaman-pass">Chat wallet password</label>' +
+      '<input class="input" id="xaman-pass" type="password" autocomplete="off">' +
+      '<button class="btn" id="btn-xaman-unlock" style="margin-top:10px">Unlock chat wallet</button>' +
+      '<button class="btn secondary" id="btn-xaman-forgot" style="margin-top:8px">Forgot password: create a new chat wallet</button>' +
+      '<button class="btn secondary" id="btn-xaman-cancel" style="margin-top:8px">Back</button></div>';
+  }
+  const saved = readPendingBinding();
+  const pending = !!S.xamanSignUrl || (saved && saved.main === main) || !!S.xamanPendingWallet;
+  if (pending) {
+    return '<div class="content"><div class="brand">Orbit Chat</div><div class="sub">Xahau Testnet · Link a chat wallet</div>' + banner +
+      '<div class="card"><div class="row"><span class="k">Main address</span><span class="mono">' + esc(shortAddr(main)) + '</span></div></div>' +
+      (S.xamanSignUrl
+        ? '<a class="btn xaman" id="xaman-bind-link" style="margin-top:10px;text-align:center;text-decoration:none" target="_blank" rel="noopener" href="' + esc(S.xamanSignUrl) + '">Sign binding in Xaman</a>' +
+          '<div id="xaman-bind-qr">' + qrSvg(S.xamanSignUrl, 168) + '</div>' +
+          '<p class="small muted center">After you sign, return here. Orbit Chat continues automatically when the binding is validated.</p>'
+        : '<p class="small muted" style="margin:10px 0">' + (S.xamanCreating ? 'Preparing the binding in Xaman…' : 'The signing request is not available.') + '</p>' +
+          (!S.xamanCreating && S.xamanPendingWallet ? '<button class="btn xaman" id="btn-xaman-retry-bind">Retry binding request</button>' : '')) +
+      '<button class="btn secondary" id="btn-xaman-check" style="margin-top:8px">Check binding</button>' +
+      '<button class="btn secondary" id="btn-xaman-cancel" style="margin-top:8px">Back</button></div>';
+  }
+  return '<div class="content"><div class="brand">Orbit Chat</div><div class="sub">Xahau Testnet · Link a chat wallet</div>' + banner +
+    '<div class="card"><div class="row"><span class="k">Main address</span><span class="mono">' + esc(shortAddr(main)) + '</span></div></div>' +
+    '<p class="small muted" style="margin:10px 0">Choose a password. It encrypts the chat wallet on this device. The encrypted copy is stored in the binding on the ledger.</p>' +
+    '<label class="label-field" for="xaman-pass">Password</label>' +
+    '<input class="input" id="xaman-pass" type="password" autocomplete="new-password">' +
+    '<label class="label-field" for="xaman-pass2">Repeat password</label>' +
+    '<input class="input" id="xaman-pass2" type="password" autocomplete="new-password">' +
+    '<button class="btn" id="btn-xaman-create" style="margin-top:10px">Create chat wallet</button>' +
+    '<button class="btn secondary" id="btn-xaman-cancel" style="margin-top:8px">Back</button></div>';
+}
+
 function render(background = false) {
   renderInner(background);
   if (mentionMenu && (S.screen !== 'group' || mentionMenu.key !== messageDraftKey(S.activeGroup))) closeMentionMenu();
@@ -4303,7 +4698,7 @@ function pollCard(grp, m, polls) {
 
 async function postPollMessage(grp, payload) {
   const w = S.wallet;
-  const { res, msg } = await sendGroupMessage(w, grp, JSON.stringify(payload), S.messages);
+  const { res, msg } = await sendGroupMessage(w, grp, JSON.stringify(payload), S.messages, null, [], S.xamanMain ? [claimMemo(S.xamanMain)] : []);
   if (S.wallet !== w) return msg;
   await saveMessage(msg);
   sortMessages();
@@ -4773,7 +5168,9 @@ function renderInner(background = false) {
   const banner = '<div class="banner-slot" data-live="banner">' + (S.errorMsg ? '<div class="banner err">' + esc(S.errorMsg) + '</div>' : '') +
                  (S.statusMsg ? '<div class="banner ok">' + esc(S.statusMsg) + '</div>' : '') + '</div>';
 
-  if (S.screen === 'login') {
+  if (S.screen === 'xaman-restore' || S.screen === 'xaman-create') {
+    body = xamanSetupHtml(banner);
+  } else if (S.screen === 'login') {
     body = '<div class="content">' +
       '<div class="brand">Orbit Chat</div>' +
       '<div class="sub">One messenger on Xahau Testnet. Your own key.</div>' +
@@ -4781,6 +5178,11 @@ function renderInner(background = false) {
       '<h1 class="center">Private messages.<br>One shared app.</h1>' +
       '<p class="center muted small" style="margin:10px 8px 18px">A shared on-ledger app.<br>Use your own wallet key.</p>' +
       banner +
+      (xamanConfigured()
+        ? '<button class="btn xaman" id="btn-xaman-signin">' + ic('wallet') + 'Sign in with Xaman</button>'
+        : '<button class="btn xaman" id="btn-xaman-soon" disabled>' + ic('wallet') + 'Sign in with Xaman — coming soon</button>') +
+      '<div class="hint">Your main Xahau address becomes your identity. The app never sees the main key.</div>' +
+      '<div class="or">or</div>' +
       '<button class="btn" id="btn-create">' + ic('plus') + 'Create wallet</button>' +
       '<div class="hint">Generates a new sEd… key in your browser</div>' +
       '<div class="or">or</div>' +
@@ -4809,7 +5211,8 @@ function renderInner(background = false) {
         '<div class="row"><span class="k">Account reserve (locked)</span><span class="mono">1.0000 XAH</span></div>' +
         '<div class="row"><span class="k">Available for fees</span><span class="mono">0.5000 XAH</span></div>' +
       '</div>' +
-      '<a class="btn xaman" style="margin-top:14px;text-decoration:none" target="_blank" rel="noopener" href="' + xamanUrl + '">' + ic('wallet') + 'Top up from Xaman</a>' +
+      (S.xamanMain ? xamanTopupHtml('Top up chat wallet') : '<a class="btn xaman" style="margin-top:14px;text-decoration:none" target="_blank" rel="noopener" href="' + xamanUrl + '">' + ic('wallet') + 'Top up from Xaman</a>') +
+      (S.xamanMain ? '<button type="button" class="btn secondary" id="btn-activate-logout" style="margin-top:14px">Switch wallet</button>' : '') +
       '<div class="hint">or send 1.5 XAH manually to the address above</div>' +
       '<div class="spacer"></div>' +
       '<div class="save"><div class="txt">Save your key before adding funds.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>' +
@@ -4852,7 +5255,7 @@ function renderInner(background = false) {
       '<div class="top"><div class="brand" style="text-align:left;margin:0">Wallet & Settings</div><button class="help-link" id="btn-help">How it works</button></div>' +
       '<div class="sub" style="text-align:left">Xahau Testnet · NetworkID 21338</div>' +
       '<div class="card" data-live="wallet" style="margin-top:14px">' +
-        '<div class="row"><span class="k">Address</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(S.wallet.address)) + '</span></div>' +
+        '<div class="row"><span class="k">Address</span><span class="mono" style="font-size:10.5px">' + esc(shortAddr(S.xamanMain || S.wallet.address)) + (S.xamanMain ? verifiedBadge(S.wallet.address) : '') + '</span></div>' +
         '<div class="row"><span class="k">Balance</span><span class="mono">' + fmtXah(S.balanceDrops) + ' XAH</span></div>' +
         '<div class="row"><span class="k">Account reserve</span><span class="mono">1.0000 XAH</span></div>' +
         '<div class="row"><span class="k">Key status</span><span class="mono">' + (S.keyRegistered ? 'Registered ✓' : 'Pending') + '</span></div>' +
@@ -4861,6 +5264,7 @@ function renderInner(background = false) {
         '<div class="row"><span class="k">AEAD</span><span class="mono">XChaCha20-Poly1305</span></div>' +
       '</div>' +
       '<button type="button" class="btn" id="btn-wallet-send" data-pay-open="" style="margin-top:12px">' + (S.pendingPayment ? 'Check pending payment' : 'Send XAH') + '</button>' +
+      (S.xamanMain ? xamanWalletHtml() : '') +
       '<form id="nick-form" class="card" style="margin-top:12px">' +
       '<label class="label-field" for="wallet-nick" style="margin-top:0">Public nickname (optional)</label>' +
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
@@ -4921,7 +5325,7 @@ function renderInner(background = false) {
       '<button class="back" id="btn-back">' + ic('back') + '</button>' +
       avatarHtml(peer) +
       '<div data-live="chat-peer" style="min-width:0"><div class="line"><span class="name" style="font-size:15px">' + esc(peerName(peer)) + '</span>' + ic('lock', 'lock') + '</div>' +
-      '<div class="mono muted" style="font-size:10px;margin-top:2px">' + esc(shortAddr(peer)) + (sess ? ' · DR step ' + (sess.dhSteps || 0) : '') + '</div></div>' +
+      '<div class="mono muted" style="font-size:10px;margin-top:2px">' + esc(shortAddr(displayAddress(peer))) + verifiedBadge(peer) + (sess ? ' · DR step ' + (sess.dhSteps || 0) : '') + '</div></div>' +
       '<button type="button" class="hide-chat" data-pay-open="' + esc(peer) + '">Send XAH</button>' +
       '<button type="button" class="hide-chat" data-user-profile="' + esc(peer) + '">Profile</button>' +
       '<button type="button" class="hide-chat" id="btn-delete-chat">Delete chat</button>' +
@@ -5100,6 +5504,111 @@ function wireEvents() {
     }
   });
   on('btn-key-modal', 'click', () => { S.modal = 'key'; render(); });
+  on('btn-xaman-signin', 'click', async () => {
+    try { await startXamanSignIn(); }
+    catch (e) { setStatus(e.message || String(e), true); }
+  });
+  on('btn-xaman-cancel', 'click', () => {
+    stopBindingWatch();
+    clearPendingBinding();
+    clearDraft('xaman-pass'); clearDraft('xaman-pass2');
+    S.screen = 'login'; S.xamanPendingMain = null; S.errorMsg = ''; S.statusMsg = ''; render();
+  });
+  on('btn-xaman-unlock', 'click', async () => {
+    const password = document.getElementById('xaman-pass')?.value || '';
+    try {
+      const restored = await restoreChatWallet(S.xamanPendingMain, password);
+      if (restored.status === 'ok') clearPendingBinding();
+      if (restored.status !== 'ok') throw new Error(restored.status === 'revoked' ? 'This binding was revoked. Create a new chat wallet.' : 'No chat wallet binding was found.');
+      S.errorMsg = '';
+      await initWallet(restored.wallet, S.xamanPendingMain);
+    } catch (e) { setStatus(e.message || String(e), true); }
+  });
+  on('btn-xaman-forgot', 'click', () => {
+    clearPendingBinding();
+    S.screen = 'xaman-create'; S.xamanReplace = true; S.errorMsg = ''; S.statusMsg = ''; render();
+  });
+  on('btn-xaman-create', 'click', async () => {
+    const password = document.getElementById('xaman-pass')?.value || '';
+    const again = document.getElementById('xaman-pass2')?.value || '';
+    try {
+      if (password !== again) throw new Error('The passwords do not match.');
+      if (S.xamanCreating) return;
+      const main = S.xamanPendingMain;
+      requireXamanAuth(main);
+      S.xamanCreating = true;
+      let created;
+      try {
+        created = await createChatWallet(password);
+        if (S.screen !== 'xaman-create' || S.xamanPendingMain !== main) return;
+        savePendingBinding({ main, chat: created.wallet.address, blob: created.blob, url: null });
+        S.xamanPendingWallet = created.wallet;
+        S.xamanPendingBlob = created.blob;
+        S.xamanSignUrl = null;
+        clearDraft('xaman-pass');
+        clearDraft('xaman-pass2');
+        watchPendingBinding(main, created.wallet);
+        render();
+        await requestPendingBinding();
+      } finally {
+        S.xamanCreating = false;
+        if (S.screen === 'xaman-create') render();
+      }
+    } catch (e) { setStatus(e.message || String(e), true); render(); }
+  });
+  on('btn-xaman-retry-bind', 'click', async () => {
+    if (S.xamanCreating) return;
+    S.xamanCreating = true;
+    try { await requestPendingBinding(); }
+    catch (e) { setStatus(e.message || String(e), true); }
+    finally { S.xamanCreating = false; if (S.screen === 'xaman-create') render(); }
+  });
+  on('btn-xaman-check', 'click', async () => {
+    try {
+      const main = S.xamanPendingMain;
+      const latest = await latestBinding(main);
+      forgetBindings(main);
+      if (!latest || latest.op !== 'bind') throw new Error('No binding is on the ledger yet.');
+      const wallet = S.xamanPendingWallet;
+      if (!wallet) {
+        const saved = readPendingBinding();
+        if (saved?.main === main && latest.chat === saved.chat && latest.blob === saved.blob) {
+          stopBindingWatch(); S.errorMsg = ''; S.statusMsg = ''; S.screen = 'xaman-restore'; render(); return;
+        }
+        throw new Error('No binding is on the ledger yet.');
+      }
+      if (!pendingMatches(latest, main, wallet)) throw new Error('The latest binding is for a different chat wallet.');
+      stopBindingWatch();
+      await finishBinding(wallet, main);
+    } catch (e) { setStatus(e.message || String(e), true); }
+  });
+  on('btn-withdraw-main', 'click', async () => {
+    try {
+      if (!S.xamanMain) throw new Error('No linked main address.');
+      await withdrawToMain(S.wallet, S.xamanMain);
+      setStatus('Withdrew the chat wallet balance above the reserve to the main wallet.');
+      syncAll();
+    } catch (e) { setStatus(e.message || String(e), true); }
+  });
+  on('btn-close-chat', 'click', async () => {
+    try {
+      if (!S.xamanMain) throw new Error('No linked main address.');
+      if (!(await deletableAccountsEnabled())) { S.deletableAccounts = false; setStatus('not available on this network yet', true); return; }
+      if (!confirm('Close the chat wallet? The remaining balance goes to your main address. This costs a small network fee.')) return;
+      await closeChatWallet(S.wallet, S.xamanMain);
+      setStatus('Chat wallet closed.');
+    } catch (e) { setStatus(e.message || String(e), true); }
+  });
+  on('btn-revoke-binding', 'click', async () => {
+    try {
+      if (!savedJwt()) throw new Error('Revoking the binding needs a Xaman signature from the main wallet.');
+      requireXamanAuth(S.xamanMain);
+      const payload = await createXamanPayload(revokeTxJson(), 'Revoke the Orbit Chat wallet binding');
+      S.xamanRevoke = { main: S.xamanMain, url: xamanLink(payload) };
+      setStatus('Tap Sign revocation in Xaman to revoke this chat wallet.');
+      render();
+    } catch (e) { setStatus(e.message || String(e), true); }
+  });
   on('btn-copy-seed', 'click', () => { if (S.wallet) navigator.clipboard?.writeText(S.wallet.seed); setStatus('Key copied to clipboard'); });
   on('btn-dl-seed', 'click', downloadKeyBackup);
 
@@ -5119,6 +5628,11 @@ function wireEvents() {
     if (S.pollTimer) clearInterval(S.pollTimer);
     stopLiveUpdates();
     lsDel(SEED_KEY);
+    lsDel(XAMAN_SESSION_KEY);
+    clearJwt();
+    S.xamanMain = null;
+    S.xamanPendingWallet = null;
+    S.xamanPendingMain = null;
     for (const key of [...drafts.keys()]) {
       if (!S.wallet || key.startsWith(S.wallet.address + ':')) drafts.delete(key);
     }
@@ -5129,6 +5643,15 @@ function wireEvents() {
     render();
   });
   on('btn-new-chat', 'click', () => { S.modal = 'newchat'; render(); });
+  on('btn-activate-logout', 'click', () => {
+    if (S.pollTimer) clearInterval(S.pollTimer);
+    stopLiveUpdates();
+    lsDel(SEED_KEY); lsDel(XAMAN_SESSION_KEY); clearJwt();
+    S.wallet = null; S.id = null; S.store = null; S.modal = null; S.xamanMain = null;
+    S.screen = 'login'; S.keyRegistered = false; S.activated = false;
+    S.statusMsg = ''; S.errorMsg = '';
+    render();
+  });
   on('btn-help', 'click', () => { S.helpReturn = S.screen; S.screen = 'help'; render(); });
   on('btn-help-back', 'click', () => {
     const back = S.helpReturn || 'login';
@@ -5295,7 +5818,7 @@ function wireEvents() {
     const selectedReply = currentReply();
     setStatus('Encrypting & sealing group message…');
     try {
-      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages, selectedReply, mentions);
+      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages, selectedReply, mentions, S.xamanMain ? [claimMemo(S.xamanMain)] : []);
       await saveMessage(msg);
       if (S.reply === selectedReply) S.reply = null;
       sortMessages();
@@ -5428,8 +5951,36 @@ const bootInv = parseInviteLink(window.location.hash || '');
 if (bootInv) S.pendingInviteLink = bootInv;
 
 // Boot: restore wallet from localStorage if present
+async function beginXamanMain(main) {
+  stopBindingWatch();
+  const saved = readPendingBinding();
+  if (saved?.main === main && await resumePendingBinding()) return;
+  if (saved) lsDel(XAMAN_PENDING_KEY);
+  S.xamanPendingMain = main;
+  forgetBindings(main);
+  const latest = await latestBinding(main);
+  S.errorMsg = '';
+  S.statusMsg = '';
+  S.screen = latest && latest.op === 'bind' ? 'xaman-restore' : 'xaman-create';
+  render();
+}
+
+const savedXaman = lsGet(XAMAN_SESSION_KEY);
 const savedSeed = lsGet(SEED_KEY);
-if (savedSeed) {
+const oauthReturn = new URLSearchParams(location.search).has('code') || new URLSearchParams(location.search).has('error');
+const pendingOnBoot = !savedXaman && !savedSeed && !oauthReturn && readPendingBinding() && savedJwt()?.account === readPendingBinding()?.main;
+if (savedXaman) {
+  (async () => {
+    try {
+      const rec = JSON.parse(savedXaman);
+      const w = await walletFromSeed(rec.seed);
+      await initWallet(w, rec.main);
+    } catch (e) {
+      render();
+      setStatus(e.message || String(e), true);
+    }
+  })();
+} else if (savedSeed) {
   (async () => {
     let w;
     try {
@@ -5441,6 +5992,17 @@ if (savedSeed) {
     }
     await initWallet(w);
   })();
+} else if (pendingOnBoot) {
+  resumePendingBinding();
 } else {
   render();
 }
+
+(async () => {
+  try {
+    const signed = await finishXamanSignIn();
+    if (signed?.account) await beginXamanMain(signed.account);
+  } catch (e) {
+    setStatus(e.message || String(e), true);
+  }
+})();
