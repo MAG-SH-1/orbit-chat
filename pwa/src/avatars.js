@@ -1,5 +1,6 @@
 import { rpc, utf8, fromUtf8, fromHex, isValidAddress } from './xahau.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { md5 } from '@noble/hashes/legacy.js';
 import { directory, latestRegistration, remember } from './directory.js';
 
 const GATEWAYS = ['https://gateway.pinata.cloud/ipfs/', 'https://ipfs.io/ipfs/', 'https://dweb.link/ipfs/'];
@@ -229,4 +230,49 @@ export function avatarParameters(reg) {
   if (reg?.uriTokenId && (reg.avatarMode === 'nft' || !reg.avatarMode))
     out.push({ name: utf8('URITokenID'), value: fromHex(reg.uriTokenId) });
   return out;
+}
+
+export function gravatarHash(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  const parts = clean.split('@');
+  if (parts.length !== 2 || !parts[0] || !parts[1].includes('.') || Array.from(clean).some(c => c.trim() === '')) throw new Error('Enter a valid email address.');
+  return Array.from(md5(utf8(clean)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const groupCache = new Map();
+export function groupAvatarHtml(addr, avatar = null) {
+  if (!isValidAddress(addr)) return '<div class="avatar"></div>';
+  const id = addr + ':' + JSON.stringify(avatar || null);
+  let entry = groupCache.get(id);
+  if (avatar && (!entry || Date.now() - entry.time > 60000)) {
+    entry = { value: entry?.value || null, time: Date.now() };
+    groupCache.set(id, entry);
+    const current = entry;
+    setTimeout(async () => {
+      let value = { kind: 'identicon', url: '' };
+      try {
+        if (avatar.t === 'nft') {
+          const token = await ownedToken(avatar.o, avatar.id);
+          if (token) {
+            const { image } = await nftImage(token);
+            if (image) value = { kind: 'nft', url: image };
+          }
+        } else if (avatar.t === 'gravatar') {
+          const url = 'https://www.gravatar.com/avatar/' + avatar.h.toLowerCase() + '?d=404';
+          if (await loadImage(url)) value = { kind: 'gravatar', url };
+        }
+      } catch {}
+      if (groupCache.get(id) !== current) return;
+      current.value = value;
+      for (const el of document.querySelectorAll('[data-group-avatar]')) {
+        if (el.getAttribute('data-group-avatar') === id) {
+          el.innerHTML = inner(addr, value);
+          el.setAttribute('data-avatar-kind', value.kind);
+        }
+      }
+    }, 0);
+  }
+  const value = entry?.value;
+  return '<div class="avatar user-avatar group-avatar" data-group-avatar="' + esc(id) +
+    '" data-avatar-kind="' + (value?.kind || 'identicon') + '">' + inner(addr, value) + '</div>';
 }

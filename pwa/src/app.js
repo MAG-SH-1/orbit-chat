@@ -1,7 +1,7 @@
 import {
   APP_ACCOUNT, generateWallet, walletFromSeed, isValidAddress,
   decodeAddress, encodeAddress, utf8, fromUtf8, toHex, fromHex, toB64, fromB64,
-  bytesEq, rpc, submitInvoke
+  bytesEq, rpc, submitInvoke, BLACKHOLE_ADDR, prepareXahPayment, submitXahPayment, checkXahPayment
 } from './xahau.js';
 import {
   directory, publicName, latestRegistration, refreshDirectory, remember,
@@ -20,13 +20,14 @@ import {
 } from './archive.js';
 import {
   DEFAULT_GROUP, ensureDefaultGroup, recoverCreatedGroupsFromOwn,
-  createGroup, postGroupState, sendGroupMessage, sendJoinRequest,
+  createGroup, loadPendingGroups, removePendingGroup, postGroupState, sendGroupMessage, sendJoinRequest,
   isGroupBanned, postGroupBan, recordGroupBan, closeGroup,
+  groupRole, mayBan, mayInvite, stateWithoutUser, receiveGroupKey, inviteAuthorized,
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
 import {
-  avatarHtml, avatarParameters, registrationPublished, listOwnedTokens,
+  avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
   ownedToken, nftImage, decodeTokenUri
 } from './avatars.js';
 
@@ -122,9 +123,13 @@ async function initWallet(w) {
   S.enhancedSecurity = S.historySetting?.enhancedSecurity === true;
   S.lastSent = null;
   S.historyDiscovered = false;
+  S.tips = [];
+  S.payment = null;
+  S.pendingPayment = (await S.store.get('meta', 'pending-payment-v1:' + APP_ACCOUNT))?.record || null;
   const savedGroups = await S.store.get('meta', 'groups-v1:' + APP_ACCOUNT);
   S.groups = savedGroups?.items ? structuredClone(savedGroups.items) : {};
   ensureDefaultGroup(S.groups);
+  S.pendingGroups = await loadPendingGroups(S.store);
   S.hiddenUsers = { ...((await S.store.get('meta', 'hidden-users'))?.peers || {}) };
   S.declinedInvites = { ...((await S.store.get('meta', 'declined-invites'))?.items || {}) };
   const rm = await S.store.get('meta', 'read-markers');
@@ -503,6 +508,10 @@ function wirePeerLinks(scope) {
       const m = S.messages.find(x => x.txHash === h);
       const ctrl = m && parseGroupControl(m.text);
       if (!ctrl || ctrl._oc !== 'ginv') return;
+      const known = S.groups[ctrl.g];
+      if (known && !inviteAuthorized(known, m.from, [m.ledger || 0, m.index || 0], ctrl.e)) {
+        setStatus('This invitation was not sent by an authorized group admin or moderator.', true); return;
+      }
       if (!await joinGroup({ addr: ctrl.g, name: ctrl.n, desc: ctrl.d, secretB64: ctrl.k, epoch: ctrl.e || 1, isPublic: !!ctrl.p, admin: ctrl.a || m.from })) return;
       await saveGroups();
       S.activeGroup = ctrl.g;
@@ -547,9 +556,17 @@ function wirePeerLinks(scope) {
   }
 }
 
-function openGroupMessageMenu(user) {
-  if (S.screen !== 'group' || !S.groups[S.activeGroup] || S.groupBusy) return;
-  S.groupAction = { type: 'menu', user, addr: S.activeGroup };
+function openGroupMessageMenu(user, message = null) {
+  if (S.groupBusy) return;
+  if (message) closeTipMenu();
+  if (S.screen === 'chat' && message || S.screen === 'group' && message && user === S.wallet.address) {
+    S.messageMenu = message;
+    S.modal = 'message-menu';
+    render();
+    return;
+  }
+  if (S.screen !== 'group' || !S.groups[S.activeGroup]) return;
+  S.groupAction = { type: 'menu', user, addr: S.activeGroup, message };
   S.modal = 'group-action';
   render();
 }
@@ -557,16 +574,29 @@ function openGroupMessageMenu(user) {
   let timer = null, startX = 0, startY = 0;
   const cancel = () => { if (timer) clearTimeout(timer); timer = null; };
   const menuTarget = e => {
-    if (S.screen !== 'group' || !(e.target instanceof Element)) return null;
-    if (e.target.closest('button')) return null;
-    return e.target.closest('#msg-list [data-group-user]');
+    if (!(e.target instanceof Element)) return null;
+    if (e.target.closest('button,a')) return null;
+    if (S.screen === 'group' || S.screen === 'chat') {
+      const message = e.target.closest('#msg-list [data-message]');
+      if (message) return message;
+    }
+    if (S.screen !== 'group') return null;
+    return e.target.closest('#group-members [data-group-user]');
+  };
+  const open = el => {
+    const h = el.getAttribute('data-message');
+    if (h) {
+      const m = S.messages.find(x => x.txHash === h);
+      if (m) openGroupMessageMenu(m.from, h);
+    } else openGroupMessageMenu(el.getAttribute('data-group-user'));
   };
   document.addEventListener('pointerdown', e => {
     cancel();
+    if (e.pointerType === 'mouse') return;
     const el = menuTarget(e);
     if (!el) return;
     startX = e.clientX; startY = e.clientY;
-    timer = setTimeout(() => { timer = null; openGroupMessageMenu(el.getAttribute('data-group-user')); }, 550);
+    timer = setTimeout(() => { timer = null; open(el); }, 550);
   });
   document.addEventListener('pointermove', e => { if (Math.abs(e.clientX - startX) + Math.abs(e.clientY - startY) > 12) cancel(); });
   document.addEventListener('pointerup', cancel);
@@ -575,7 +605,7 @@ function openGroupMessageMenu(user) {
     const el = menuTarget(e);
     if (!el) return;
     e.preventDefault(); cancel();
-    openGroupMessageMenu(el.getAttribute('data-group-user'));
+    open(el);
   });
 })();
 
@@ -696,8 +726,9 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
     }
     if (pairKey) {
       try {
-        const { text, mkFp } = pairDecrypt(pairKey, e.from, e.to, env);
+        const { text, mkFp, reply } = pairDecrypt(pairKey, e.from, e.to, env);
         msg.text = text;
+        if (reply) msg.reply = reply;
         msg.mkFp = mkFp;
         msg.mode = 'saved';
         delete msg.unavailable;
@@ -730,7 +761,7 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
       } else if (sessRow.state) {
         st = deserializeState(sessRow.state);
       } else throw new Error('No ratchet state on this device');
-      const { text, mkFp } = ratchetDecrypt(st, env);
+      const { text, mkFp, reply } = ratchetDecrypt(st, env);
       const nextRow = {
         ...sessRow,
         recovered: historical || ((env.hs === 1 && e.Blob) ? false : !!sessRow.recovered),
@@ -743,6 +774,7 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
       S.sessions[peerAddr] = nextRow;
       await S.store.put('sessions', nextRow);
       msg.text = text;
+      if (reply) msg.reply = reply;
       msg.mkFp = mkFp;
       delete msg.unavailable;
     } catch (err) {
@@ -758,19 +790,11 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
     }
   }
   await saveMessage(msg);
-  // Apply automatic group key rotations (gkey) from a known group admin.
+  // Verify rotation keys against the signed group history during group sync.
   if (!msg.unavailable && !outgoing) {
     const ctrl = parseGroupControl(msg.text);
     if (ctrl && ctrl._oc === 'gkey' && S.groups[ctrl.g]) {
-      const grp = S.groups[ctrl.g];
-      if (!grp.admins?.length || grp.admins.includes(e.from)) {
-        if (grp.keys[ctrl.e] !== ctrl.k) {
-          grp.keys[ctrl.e] = ctrl.k;
-          if (ctrl.e > (grp.epoch || 0)) grp.epoch = ctrl.e;
-          delete grp.removedEpoch;
-          await saveGroups();
-        }
-      }
+      if (receiveGroupKey(S.groups[ctrl.g], e.from, ctrl)) await saveGroups();
     }
   }
 }
@@ -778,7 +802,7 @@ async function processMessage(e, senderLookups, replay = false, historical = fal
 async function readUserHistory() {
   const w = S.wallet, cache = S.historyCache;
   // Direct messages appear in both the sender's and the recipient's histories.
-  const own = await history(w.address, { forward: true, min: cache.own });
+  const own = await history(w.address, { forward: true, min: cache.tipsVersion === 1 ? cache.own : -1 });
   if (S.wallet !== w) throw new Error('Wallet changed.');
   const known = new Set(cache.entries.map(e => e.h));
   const merged = new Map(cache.entries.map(e => [e.h, e]));
@@ -802,12 +826,17 @@ async function readUserHistory() {
       }
     } catch (err) { console.warn('Could not read deletion marker', h); }
   }
+  mergeTips([...(cache.tips || []), ...own.map(ledgerTip)]);
+  const tipsChanged = cache.tipsVersion !== 1 || (cache.tips || []).length !== S.tips.length;
+  cache.tips = [...S.tips];
+  cache.tipsVersion = 1;
   const recoveredGroups = recoverCreatedGroupsFromOwn(w, own, S.groups);
   const last = (list, old) => list.reduce((n, e) => e.validated === false ? n : Math.max(n, position(e)[0]), old);
   return {
     cache,
     deletes: [...deletes.values()],
     recoveredGroups,
+    tipsChanged,
     own: last(own, cache.own),
     app: cache.app,
     entries: [...merged.values()].sort((a, b) => beforePos([a.ledger, a.index], [b.ledger, b.index])),
@@ -845,7 +874,7 @@ function restoreHistorySetting() {
 }
 
 async function saveHistory(cache, data) {
-  const changed = cache.entries.length !== data.entries.length || cache.own !== data.own || cache.app !== data.app ||
+  const changed = data.tipsChanged || cache.entries.length !== data.entries.length || cache.own !== data.own || cache.app !== data.app ||
       (cache.deletes || []).length !== data.deletes.length;
   cache.deletes = data.deletes;
   S.deletedChats = deletionMap(cache.deletes);
@@ -973,7 +1002,7 @@ function groupPersonallyDeleted(addr) {
     if (m.isGroup || m.unavailable || m.out) continue;
     if (beforePos([m.ledger || 0, m.index || 0], d.pos) <= 0) continue;
     const c = parseGroupControl(m.text);
-    if (c?._oc === 'ginv' && c.g === addr && (grp?.admins || []).includes(m.from)) return false;
+    if (c._oc === 'ginv' && c.g === addr && inviteAuthorized(grp, m.from, [m.ledger || 0, m.index || 0], c.e)) return false;
   }
   return true;
 }
@@ -987,7 +1016,7 @@ function restoreGroupInvites() {
     const c = parseGroupControl(m.text);
     if (!c || c._oc !== 'ginv') continue;
     const d = groupPersonalMarker(c.g), grp = S.groups[c.g];
-    if (!d || !grp || grp.closed || !(grp.admins || []).includes(m.from)) continue;
+    if (!d || !grp || grp.closed || !inviteAuthorized(grp, m.from, [m.ledger || 0, m.index || 0], c.e)) continue;
     if (beforePos([m.ledger || 0, m.index || 0], d.pos) <= 0) continue;
     if (grp.restoredInvite === m.txHash) continue;
     if (!grp.keys[c.e]) grp.keys[c.e] = c.k;
@@ -1188,6 +1217,7 @@ async function syncAll() {
 
     render(true);
     loadContactNames();
+    refreshGroupTips();
     if (S.deferredGroupJoin) {
       const info = S.deferredGroupJoin;
       S.deferredGroupJoin = null;
@@ -1209,8 +1239,10 @@ async function syncAll() {
   }
 }
 
-async function sendMessage(peerAddr, text, { internal = false } = {}) {
+async function sendMessage(peerAddr, text, { internal = false, onSubmit = null } = {}) {
   const clean = text.trim();
+  const selectedReply = !internal && currentReply()?.chat === peerAddr ? currentReply() : null;
+  const reply = selectedReply ? { h: selectedReply.h, s: selectedReply.s, a: selectedReply.a } : null;
   if (!clean || (!internal && (S.sending || S.importing))) return;
   if (!internal) {
     S.sending = true;
@@ -1247,7 +1279,7 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
       } else {
         pairKey = fromB64(sessRow.pairKey);
       }
-      const enc = pairEncrypt(pairKey, S.wallet.address, peerAddr, clean, isHs);
+      const enc = pairEncrypt(pairKey, S.wallet.address, peerAddr, clean, isHs, reply);
       envelope = enc.envelope;
       mkFp = enc.mkFp;
       memos.unshift({ type: utf8('OC1'), data: utf8(JSON.stringify(envelope)) });
@@ -1273,7 +1305,7 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
       } else {
         st = deserializeState(sessRow.state);
       }
-      const enc = ratchetEncrypt(st, clean, isHs);
+      const enc = ratchetEncrypt(st, clean, isHs, reply);
       envelope = enc.envelope;
       mkFp = enc.mkFp;
       memos.push({ type: utf8('OC1'), data: utf8(JSON.stringify(envelope)) });
@@ -1296,8 +1328,10 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
       hookParameters: [{ name: utf8('OP'), value: utf8('MSG') }],
       memos,
       blob: kemCt || undefined,
+      ...(onSubmit ? { onSubmit } : {}),
     });
 
+    try {
     nextRow.lastTime = res.date || Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
     S.sessions[peerAddr] = nextRow;
     await S.store.put('sessions', nextRow);
@@ -1308,6 +1342,7 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
       from: S.wallet.address,
       to: peerAddr,
       text: clean,
+      ...(reply ? { reply } : {}),
       date: nextRow.lastTime,
       out: true,
       ledger: res.ledger,
@@ -1319,6 +1354,7 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
       fee: res.fee,
       mode: enhanced ? 'enhanced' : 'saved',
     });
+    if (selectedReply && S.reply === selectedReply) S.reply = null;
     const pos = [res.ledger, res.index || 0];
     const latest = latestSentHistory();
     if (!latest || beforePos(pos, latest.pos) > 0) S.lastSent = { pos, enhanced };
@@ -1333,6 +1369,10 @@ async function sendMessage(peerAddr, text, { internal = false } = {}) {
     // refresh balance
     const ai = await rpc('account_info', { account: S.wallet.address, ledger_index: 'validated' });
     if (ai.account_data) S.balanceDrops = Number(ai.account_data.Balance || 0);
+    } catch (localError) {
+      if (!onSubmit) throw localError;
+      console.warn('Invitation delivered; local update failed', localError);
+    }
   } catch (e) {
     if (internal) throw e;
     S.failedSend = peerAddr;
@@ -1605,7 +1645,7 @@ function conversationRows(convos) {
   const visible = convos.filter(c => !c.hidden);
   const hidden = convos.filter(c => c.hidden);
   const row = (c, idx) =>
-    '<div class="chat" ' + (c.isGroup ? 'data-open-group="' : 'data-open-peer="') + esc(c.addr) + '">' + (c.isGroup ? '<div class="avatar av' + ((idx % 4) + 1) + '">#</div>' : avatarHtml(c.addr)) +
+    '<div class="chat" ' + (c.isGroup ? 'data-open-group="' : 'data-open-peer="') + esc(c.addr) + '">' + (c.isGroup ? groupAvatarHtml(c.addr, S.groups[c.addr]?.av) : avatarHtml(c.addr)) +
     '<div class="chatbody"><div class="line"><span class="name">' + esc(c.name) + '</span>' +
     (c.isGroup ? '<span class="g-tag">' + (c.isPublic ? 'Public' : 'Group') + '</span>' : ic('lock')) +
     (c.muted ? '<span class="small muted">🔇</span>' : '') +
@@ -1661,34 +1701,148 @@ async function deleteChat(peer) {
   }
 }
 
-async function doCreateGroup(name, desc, isPublic) {
+async function reloadPendingGroups() {
+  const store = S.store;
+  if (!store) return;
+  const items = await loadPendingGroups(store);
+  if (S.store === store) S.pendingGroups = items;
+}
+function pendingGroupsHtml() {
+  const items = S.pendingGroups || [];
+  if (!items.length) return '';
+  return '<section id="pending-groups">' + items.map(p => {
+    const busy = S.creatingGroup && S.creatingGroupAddr === p.addr;
+    return '<div class="card" style="margin-bottom:8px"><div class="line">' + groupAvatarHtml(p.addr) +
+      '<div style="flex:1;min-width:0"><b>' + esc(p.name) + '</b><div class="small muted">Setup not finished, Retry</div></div>' +
+      '<button type="button" class="btn secondary" style="width:auto" data-retry-group="' + esc(p.addr) + '" ' +
+      (S.creatingGroup ? 'disabled' : '') + '>' + (busy ? '<span class="action-spinner"></span> Finishing…' : 'Retry') + '</button></div>' +
+      (p.error ? '<div class="small" role="alert" style="margin-top:6px">' + esc(p.error) + '</div>' : '') +
+      '<div class="small muted" style="margin-top:6px">Retry continues with the same group account and does not fund it again.</div></div>';
+  }).join('') + '</section>';
+}
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const b = e.target.closest('[data-retry-group]');
+  if (!b || b.disabled || S.creatingGroup) return;
+  const p = (S.pendingGroups || []).find(x => x.addr === b.getAttribute('data-retry-group'));
+  if (p) doCreateGroup(p.name, '', p.isPublic, p);
+});
+
+async function doCreateGroup(name, desc, isPublic, pending = null) {
   if (S.creatingGroup) return;
   S.creatingGroup = true;
-  setStatus('Creating & blackholing group account on Xahau…');
+  S.creatingGroupAddr = pending?.addr || null;
+  const w = S.wallet, store = S.store;
+  setStatus(pending ? 'Finishing group setup on Xahau…' : 'Creating & blackholing group account on Xahau…');
   let locked = false;
   try {
     await lockHistory();
     locked = true;
-    const { group, fees, reserveDrops } = await createGroup(S.wallet, { name, desc, isPublic, enhancedSecurity: S.enhancedSecurity });
-    S.groups[group.addr] = group;
+    const run = async () => {
+      if (pending) {
+        const latest = (await loadPendingGroups(store)).find(p => p.addr === pending.addr);
+        if (!latest) throw new Error('This group setup is already finished.');
+        pending = latest;
+        S.creatingGroupAddr = pending.addr;
+      }
+      // Persist through the creation flow before any transaction is submitted.
+      return createGroup(w, { name, desc, isPublic, enhancedSecurity: S.enhancedSecurity, store, pending });
+    };
+    const { group, fees, reserveDrops, pending: completed } = navigator.locks
+      ? await navigator.locks.request('orbit-create-group-' + w.address, run) : await run();
+    if (S.wallet !== w) throw new Error('Wallet changed.');
+    if (!S.groups[group.addr]) S.groups[group.addr] = group;
     S.balanceDrops -= (fees + reserveDrops);
     await saveGroups();
+    await removePendingGroup(store, completed);
     S.modal = null;
     S.activeGroup = group.addr;
     S.screen = 'group';
     setStatus('Group created & blackholed ✓');
   } catch (err) {
+    S.modal = null;
+    if (S.wallet === w) S.screen = 'chats';
     setStatus('Create group failed: ' + (err.message || err), true);
   } finally {
+    try { if (S.wallet === w) await reloadPendingGroups(); } catch {}
     if (locked) unlockHistory();
     S.creatingGroup = false;
+    S.creatingGroupAddr = null;
     render();
   }
 }
 
-async function doInviteMember(grp, targetAddr) {
-  if (S.groupBusy) return;
+const ROLE_HELP = 'Admins manage the group, its settings and roles, and can delete it. Moderators can ban and unban regular members, approve or reject join requests, and invite members to private groups. Regular members can send messages.';
+function roleHtml(grp, user) {
+  const role = groupRole(grp, user);
+  if (!role) return '';
+  const ru = (document.documentElement.lang || 'en').toLowerCase().startsWith('ru');
+  const text = role === 'admin' ? (ru ? 'Админ' : 'Admin') : (ru ? 'Модератор' : 'Moderator');
+  return '<span class="role-label role-' + role + '">' + text + '</span>';
+}
+async function refreshGroupState(grp) {
+  const unavail = new Set(S.messages.filter(m => m.isGroup && m.unavailable).map(m => m.txHash));
+  return syncGroup(S.wallet, S.id, grp, S.seenTx, saveMessage, unavail);
+}
+function applyLocalGroupState(grp, next) {
+  grp.av = next.av || null;
+  for (const k of ['name', 'desc', 'admins', 'mods', 'members', 'epoch', 'keys']) {
+    if (next[k] !== undefined) grp[k] = next[k];
+  }
+}
+async function distributeGroupKey(grp) {
+  const payload = JSON.stringify({
+    _oc: 'gkey', g: grp.addr, n: grp.name, d: grp.desc || '',
+    e: grp.epoch, k: grp.keys[grp.epoch], p: grp.isPublic ? 1 : 0, a: S.wallet.address
+  });
+  let failed = 0;
+  const recipients = new Set([...(grp.members || []), ...(grp.admins || []), ...(grp.mods || [])]);
+  for (const m of recipients) {
+    if (m !== S.wallet.address && !isGroupBanned(grp, m)) {
+      try { await sendMessage(m, payload, { internal: true }); }
+      catch (err) { failed++; console.warn('Could not redistribute key to', m, err); }
+    }
+  }
+  return failed;
+}
+function mayApprove(grp, actor) {
+  return !!groupRole(grp, actor);
+}
+function setInviteOutbox(grp, user, value) {
+  const out = { ...(grp.inviteOutbox || {}) };
+  if (value) out[user] = value; else delete out[user];
+  grp.inviteOutbox = out;
+}
+async function checkInviteSubmission(record) {
+  if (!record?.hash) return 'none';
+  const tx = await rpc('tx', { transaction: record.hash });
+  if (tx.validated) return tx.meta?.TransactionResult === 'tesSUCCESS' ? 'sent' : 'none';
+  if (tx.error && tx.error !== 'txnNotFound') throw new Error('Could not check the previous invitation: ' + tx.error);
+  const ledger = await rpc('ledger_current');
+  if (!ledger.ledger_current_index) throw new Error('Could not check the previous invitation on the ledger.');
+  if (ledger.ledger_current_index <= record.lastLedger + 5) {
+    throw new Error('The previous invitation is still awaiting confirmation. Retry shortly.');
+  }
+  return 'none';
+}
+function outgoingInviteExists(grp, user) {
+  return S.messages.some(m => {
+    if (m.isGroup || !m.out || m.unavailable || m.peerAddr !== user) return false;
+    const c = parseGroupControl(m.text);
+    return c?._oc === 'ginv' && c.g === grp.addr;
+  });
+}
+async function doInviteMemberInner(grp, targetAddr, approval = false, retry = false) {
+  if (S.groupBusy) {
+    setStatus('Another group action is in progress. Try the invitation again shortly.', true);
+    return;
+  }
   if (groupUnavailable(grp)) { setStatus('This group is deleted or unavailable.', true); return; }
+  const allowed = () => approval
+    ? mayApprove(grp, S.wallet.address) && (grp.requests || []).some(r => r.addr === targetAddr)
+    : mayInvite(grp, S.wallet.address) ||
+      (retry && mayApprove(grp, S.wallet.address) && (grp.members || []).includes(targetAddr));
+  if (!allowed()) { setStatus('You do not have permission to invite this user.', true); return; }
   if (isGroupBanned(grp, targetAddr)) { setStatus('This user is banned. Unban them before inviting them.', true); return; }
   if (!isValidAddress(targetAddr) || targetAddr === S.wallet.address) {
     setStatus('Enter a valid member Xahau address.', true);
@@ -1700,66 +1854,302 @@ async function doInviteMember(grp, targetAddr) {
   try {
     await lockHistory();
     locked = true;
-    if (!grp.members.includes(targetAddr)) {
-      grp.members = [...grp.members, targetAddr];
-      await postGroupState(S.wallet, grp, fromB64(grp.keys[grp.epoch]), S.enhancedSecurity);
+    await refreshGroupState(grp);
+    if (grp.closed || !allowed()) throw new Error('Your current role cannot send this invitation.');
+    if (isGroupBanned(grp, targetAddr)) throw new Error('This user is banned.');
+
+    const previous = grp.inviteOutbox?.[targetAddr];
+    if (previous?.hash && await checkInviteSubmission(previous) === 'sent') {
+      setInviteOutbox(grp, targetAddr, null);
+      grp.requests = (grp.requests || []).filter(r => r.addr !== targetAddr);
+      await saveGroups();
+      setStatus('Invite sent to ' + shortAddr(targetAddr) + ' ✓');
+      return;
+    }
+    if (!S.keyRegistered) throw new Error('Register your keys first.');
+    if (!S.historyDiscovered) throw new Error('Your history has not loaded yet. Try sending again shortly.');
+    const key = grp.keys?.[grp.epoch];
+    if (!key) throw new Error('You do not have the current encryption key for this group.');
+
+    setInviteOutbox(grp, targetAddr, { error: '', approval });
+    await saveGroups();
+
+    // Check the recipient before changing group membership.
+    let peer;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        peer = await fetchPeerKeys(targetAddr);
+        if (!peer) throw new Error('Recipient has not registered keys in Orbit Chat yet.');
+        break;
+      } catch (err) {
+        if (attempt === 1) throw err;
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+
+    if (!(grp.members || []).includes(targetAddr)) {
+      const next = { ...grp, members: [...(grp.members || []), targetAddr] };
+      await postGroupState(S.wallet, next, fromB64(key), S.enhancedSecurity);
+      grp.members = next.members;
+      await saveGroups().catch(console.warn);
     }
     const payload = JSON.stringify({
       _oc: 'ginv', g: grp.addr, n: grp.name, d: grp.desc || '',
-      e: grp.epoch, k: grp.keys[grp.epoch], p: grp.isPublic ? 1 : 0, a: S.wallet.address
+      ...(grp.av ? { av: grp.av } : {}),
+      e: grp.epoch, k: key, p: grp.isPublic ? 1 : 0, a: S.wallet.address
     });
-    await sendMessage(targetAddr, payload, { internal: true });
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await sendMessage(targetAddr, payload, {
+          internal: true,
+          onSubmit: async tx => {
+            setInviteOutbox(grp, targetAddr, { ...tx, error: '', approval });
+            await saveGroups();
+          }
+        });
+        break;
+      } catch (err) {
+        const record = grp.inviteOutbox?.[targetAddr];
+        if (record?.hash) {
+          const state = await checkInviteSubmission(record);
+          if (state === 'sent') break;
+          setInviteOutbox(grp, targetAddr, { error: '', approval });
+          await saveGroups().catch(console.warn);
+        }
+        const message = String(err.message || err);
+        if (attempt === 2 || message.includes('Message too long')) throw err;
+        setStatus('Invitation message was not sent. Retrying…');
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        await refreshGroupState(grp);
+        if (grp.closed || isGroupBanned(grp, targetAddr) || !(grp.members || []).includes(targetAddr) ||
+            !(mayInvite(grp, S.wallet.address) || mayApprove(grp, S.wallet.address)))
+          throw new Error('This invitation is no longer authorized.');
+        if (grp.epoch !== JSON.parse(payload).e)
+          throw new Error('The group key changed. Retry to send an invitation with the current key.');
+      }
+    }
+    setInviteOutbox(grp, targetAddr, null);
     grp.requests = (grp.requests || []).filter(r => r.addr !== targetAddr);
-    await saveGroups();
+    await saveGroups().catch(console.warn);
+    S.failedInvite = null;
     setStatus('Invite sent to ' + shortAddr(targetAddr) + ' ✓');
   } catch (err) {
-    setStatus('Invite failed: ' + (err.message || err), true);
+    const message = String(err.message || err);
+    if (locked) {
+      const previous = grp.inviteOutbox?.[targetAddr];
+      setInviteOutbox(grp, targetAddr, { ...(previous || {}), error: message, approval: (grp.members || []).includes(targetAddr) ? false : approval });
+      await saveGroups().catch(console.warn);
+      S.activeGroup = grp.addr;
+      if (S.screen === 'group') S.modal = 'group-info';
+    }
+    setStatus('Invite failed: ' + message, true);
   } finally {
     if (locked) unlockHistory();
     S.groupBusy = false;
     render();
   }
 }
+function inviteOutboxHtml(grp) {
+  if (groupUnavailable(grp)) return '';
+  const out = Object.entries(grp.inviteOutbox || {}).filter(([u]) => !isGroupBanned(grp, u));
+  // Recover invitations from older versions that added a private member without sending a DM.
+  if (groupRole(grp, S.wallet.address) === 'admin' && !grp.isPublic) {
+    for (const u of grp.members || []) {
+      if (u === S.wallet.address || isGroupBanned(grp, u) || out.some(([a]) => a === u)) continue;
+      if (!outgoingInviteExists(grp, u) && !S.messages.some(m => m.isGroup && m.peerAddr === grp.addr && m.from === u))
+        out.push([u, { legacy: true }]);
+    }
+  }
+  return out.map(([u, v]) => {
+    const busy = S.groupBusy;
+    const permitted = mayInvite(grp, S.wallet.address) || (mayApprove(grp, S.wallet.address) && ((grp.members || []).includes(u) || v.approval));
+    if (!permitted) return '';
+    return '<div class="banner ' + (v.legacy ? '' : 'err') + ' invite-retry" data-invite-outbox="' + esc(u) + '">' +
+      '<div>' + (busy && !v.error && !v.legacy ? 'Sending invitation to ' : v.legacy ? 'No sent invitation is recorded on this device for ' : 'Invitation not confirmed for ') +
+      esc(peerName(u)) + '.' + (v.error ? ' ' + esc(v.error) : '') + '</div>' +
+      '<button type="button" class="btn secondary" style="margin-top:6px" data-retry-invite="' + esc(u) + '" ' + (busy ? 'disabled' : '') + '>' +
+      (v.legacy ? 'Send invitation' : 'Retry') + '</button></div>';
+  }).join('');
+}
+function pendingInvitations() {
+  const latest = new Map();
+  const sorted = [...S.messages].sort((a, b) => beforePos([a.ledger || 0, a.index || 0], [b.ledger || 0, b.index || 0]));
+  for (const m of sorted) {
+    if (m.isGroup || m.unavailable || m.out) continue;
+    const c = parseGroupControl(m.text);
+    if (c?._oc === 'ginv') latest.set(c.g, { m, c });
+  }
+  return [...latest.values()].filter(({ m, c }) => {
+    const grp = S.groups[c.g];
+    if (S.declinedInvites[m.txHash] || S.hiddenUsers[m.from]) return false;
+    if (grp) {
+      if (grp.closed || isGroupBanned(grp, S.wallet.address)) return false;
+      if (!inviteAuthorized(grp, m.from, [m.ledger || 0, m.index || 0], c.e)) return false;
+      if (!groupUnavailable(grp) && grp.keys?.[c.e] === c.k) return false;
+      if (c.e < (grp.stateEpoch || 0)) return false;
+    }
+    return true;
+  }).reverse();
+}
+function invitationAvatar(c) {
+  const known = S.groups[c.g];
+  return groupAvatarHtml(c.g, known && known.rolesVersion ? known.av : (c.av || null));
+}
+const GROUP_AVATAR_HELP = 'Only admins can change the group avatar, with one signed group update. Use an NFT you own, a Gravatar, or the default identicon generated from the group address.';
+function openGroupAvatar() {
+  const grp = S.groups[S.activeGroup];
+  if (!grp || grp.closed || groupRole(grp, S.wallet.address) !== 'admin' || groupFeedback) return;
+  S.groupAvatarPicker = {
+    addr: grp.addr, mode: grp.av?.t || 'identicon',
+    token: grp.av?.t === 'nft' && grp.av.o === S.wallet.address ? grp.av.id : '',
+    tokens: null, images: {}, loading: false, error: '',
+  };
+  S.modal = 'group-avatar';
+  render();
+}
+function renderGroupAvatarPicker() {
+  const p = S.groupAvatarPicker;
+  const grp = p && S.groups[p.addr];
+  if (!grp) return '';
+  const labels = { nft: 'NFT', gravatar: 'Gravatar', identicon: 'Identicon' };
+  let body = '';
+  if (p.mode === 'nft') {
+    body = p.loading ? '<p class="small muted">Loading your NFTs…</p>' :
+      (p.tokens?.length ? '<div class="avatar-nfts">' + p.tokens.map(t => {
+        const m = p.images[t.index] || {};
+        const label = m.name || decodeTokenUri(t) || t.index;
+        return '<button type="button" class="avatar-nft ' + (p.token === t.index ? 'selected' : '') +
+          '" data-group-avatar-token="' + esc(t.index) + '">' +
+          (m.image ? '<img src="' + esc(m.image) + '" alt="" referrerpolicy="no-referrer">' :
+            '<span class="avatar-nft-empty">' + (m.loaded ? 'Image unavailable' : 'Loading…') + '</span>') +
+          '<span class="avatar-nft-name">' + esc(label) + '</span></button>';
+      }).join('') + '</div>' : '<p class="small muted">Your wallet owns no Xahau URIToken NFTs.</p>');
+  } else if (p.mode === 'gravatar') {
+    body = '<input class="input" type="email" id="ga-email" placeholder="Email for Gravatar" autocomplete="off">' +
+      '<p class="small muted" style="margin:8px 0">Only a hash of the email is saved in the group update, not the email address. Loading a Gravatar contacts Gravatar.</p>';
+  } else {
+    body = '<p class="small muted">A colored icon generated from the group address. This is the default.</p>';
+  }
+  return '<div class="modal-bg" data-close-modal="1"><div class="modal" id="group-avatar-dialog">' +
+    '<div class="line" style="gap:10px;margin-bottom:12px">' + groupAvatarHtml(grp.addr, grp.av) + '<h3>Group avatar</h3></div>' +
+    '<p class="small muted" style="margin:0 0 10px">' + GROUP_AVATAR_HELP + '</p>' +
+    '<div class="avatar-modes" style="grid-template-columns:repeat(3,1fr);margin-bottom:10px">' +
+    Object.entries(labels).map(([id,label]) => '<button type="button" class="btn secondary ' + (p.mode === id ? 'selected' : '') +
+      '" data-group-avatar-mode="' + id + '">' + label + '</button>').join('') + '</div>' + body +
+    (p.error ? '<div class="banner err" role="alert" style="margin-top:8px">' + esc(p.error) + '</div>' : '') +
+    '<div style="display:flex;gap:8px;margin-top:12px"><div style="flex:1"><button type="button" class="btn secondary" id="btn-group-avatar-cancel" style="width:100%">Cancel</button></div>' +
+    '<div style="flex:1"><button type="button" class="btn key" id="btn-group-avatar-save" style="width:100%">Save avatar</button></div></div></div></div>';
+}
+function wireGroupAvatar() {
+  const p = S.groupAvatarPicker;
+  document.getElementById('btn-group-avatar')?.addEventListener('click', openGroupAvatar);
+  document.getElementById('btn-group-avatar-cancel')?.addEventListener('click', () => {
+    if (groupFeedback) return;
+    clearDraft('ga-email');
+    S.groupAvatarPicker = null;
+    S.modal = 'group-info';
+    render();
+  });
+  if (!p || S.modal !== 'group-avatar') return;
+  for (const el of document.querySelectorAll('[data-group-avatar-mode]')) {
+    el.onclick = async () => {
+      if (groupFeedback) return;
+      p.mode = el.getAttribute('data-group-avatar-mode');
+      p.error = '';
+      if (p.mode === 'nft' && !p.tokens) {
+        p.loading = true;
+        render();
+        const w = S.wallet;
+        try {
+          const tokens = await listOwnedTokens(w.address);
+          p.tokens = tokens;
+          for (const t of tokens) {
+            nftImage(t).then(m => {
+              p.images[t.index] = { ...m, loaded: true };
+              if (S.groupAvatarPicker === p && S.modal === 'group-avatar' && !groupFeedback) render();
+            });
+          }
+        } catch (err) { p.error = String(err.message || err); }
+        p.loading = false;
+      }
+      if (S.groupAvatarPicker === p && S.modal === 'group-avatar') render();
+    };
+  }
+  for (const el of document.querySelectorAll('[data-group-avatar-token]')) {
+    el.onclick = () => {
+      if (groupFeedback) return;
+      p.token = el.getAttribute('data-group-avatar-token');
+      p.error = '';
+      render();
+    };
+  }
+  document.getElementById('btn-group-avatar-save')?.addEventListener('click', () => {
+    if (groupFeedback || S.groupBusy) return;
+    const grp = S.groups[p.addr];
+    if (!grp || groupRole(grp, S.wallet.address) !== 'admin') return;
+    try {
+      let avatar = null;
+      if (p.mode === 'nft') {
+        if (!p.token) throw new Error('Choose an NFT owned by your wallet.');
+        avatar = { t: 'nft', id: p.token.toUpperCase(), o: S.wallet.address };
+      } else if (p.mode === 'gravatar') {
+        avatar = { t: 'gravatar', h: gravatarHash(document.getElementById('ga-email')?.value || '') };
+      }
+      if (JSON.stringify(avatar) === JSON.stringify(grp.av || null)) throw new Error('This is already the group avatar.');
+      p.error = '';
+      clearDraft('ga-email');
+      feedbackClick = { selector: '#btn-group-avatar-save' };
+      withGroupFeedback('prepare', 'Checking avatar…', () => askGroupActionInner('avatar', '', avatar));
+    } catch (err) {
+      p.error = String(err.message || err);
+      render();
+    }
+  });
+}
+function pendingInvitationsHtml() {
+  const list = pendingInvitations();
+  if (!list.length) return '';
+  return '<section class="card pending-invites" id="pending-invitations"><div class="small">Pending invitations (' + list.length + ')</div>' +
+    list.map(({ m, c }) => '<div class="pending-invite"><div class="line">' + invitationAvatar(c) + '<b>' + esc(c.n || 'Group') + '</b></div>' +
+      '<div class="small muted">From ' + esc(peerName(m.from)) + ' · ' + (c.p ? 'Public group' : 'Private encrypted group') + '</div>' +
+      '<div class="btns" style="display:flex;gap:8px;margin-top:8px"><button type="button" class="btn" data-accept-inv="' + esc(m.txHash) + '">Accept</button>' +
+      '<button type="button" class="btn secondary" data-decline-inv="' + esc(m.txHash) + '">Decline</button></div></div>').join('') + '</section>';
+}
 
-async function doRemoveMember(grp, targetAddr, ban = false) {
+function rotatedGroup(grp, next) {
+  const epoch = (grp.epoch || 1) + 1;
+  const secret = new Uint8Array(32);
+  crypto.getRandomValues(secret);
+  return { ...next, epoch, keys: { ...grp.keys, [epoch]: toB64(secret) } };
+}
+async function doRemoveMemberInner(grp, targetAddr, ban = false) {
   if (S.groupBusy) return;
   S.groupBusy = true;
   setStatus('Rotating group key & removing member…');
   let locked = false;
-  let previous = null;
   try {
     await lockHistory();
     locked = true;
+    await refreshGroupState(grp);
     if (grp.closed) throw new Error('This group was deleted by an admin.');
-    previous = { epoch: grp.epoch, members: [...(grp.members || [])], keys: { ...grp.keys } };
-    const newSecret = new Uint8Array(32);
-    crypto.getRandomValues(newSecret);
-    const newSecretB64 = toB64(newSecret);
-    const newEpoch = (grp.epoch || 1) + 1;
-    grp.epoch = newEpoch;
-    grp.keys[newEpoch] = newSecretB64;
-    grp.members = (grp.members || []).filter(m => m !== targetAddr);
-    const res = await postGroupState(S.wallet, grp, newSecret, S.enhancedSecurity, { banUser: ban ? targetAddr : null });
-    previous = null;
+    if (ban ? !canModerate(grp, targetAddr) :
+        (groupRole(grp, S.wallet.address) !== 'admin' || groupRole(grp, targetAddr) === 'admin'))
+      throw new Error('You do not have permission to remove this user.');
+    const next = rotatedGroup(grp, stateWithoutUser(grp, targetAddr));
+    const res = await postGroupState(S.wallet, next, fromB64(next.keys[next.epoch]), S.enhancedSecurity, { banUser: ban ? targetAddr : null, rotate: true });
+    applyLocalGroupState(grp, next);
     if (ban) {
       recordGroupBan(grp, targetAddr, true, [res.ledger, res.index || 0]);
       S.balanceDrops -= Number(res.fee || 0);
     }
-    const payload = JSON.stringify({
-      _oc: 'gkey', g: grp.addr, n: grp.name, d: grp.desc || '',
-      e: newEpoch, k: newSecretB64, p: grp.isPublic ? 1 : 0, a: S.wallet.address
-    });
-    for (const m of grp.members) {
-      if (m !== S.wallet.address && !isGroupBanned(grp, m)) {
-        try { await sendMessage(m, payload, { internal: true }); }
-        catch (err) { console.warn('Could not redistribute key to', m, err); }
-      }
-    }
     await saveGroups();
-    setStatus((ban ? 'User banned & ' : 'Member removed & ') + 'key rotated to epoch ' + newEpoch + ' ✓');
+    const failed = await distributeGroupKey(grp);
+    await saveGroups();
+    setStatus((ban ? 'User banned & ' : 'Member removed & ') + 'key rotated to epoch ' + next.epoch +
+      (failed ? '. Could not send the new key to ' + failed + ' member(s).' : ' ✓'), !!failed);
     return true;
   } catch (err) {
-    if (ban && previous) Object.assign(grp, previous);
     setStatus('Remove failed: ' + (err.message || err), true);
   } finally {
     if (locked) unlockHistory();
@@ -1789,8 +2179,85 @@ async function doOpenCatalog(force = false) {
 
 const exactXah = drops => (Number(drops || 0) / 1e6).toFixed(6) + ' XAH';
 function canModerate(grp, user) {
-  return !!grp && !grp.closed && !!S.wallet && (grp.admins || []).includes(S.wallet.address) &&
-    user !== S.wallet.address && !(grp.admins || []).includes(user);
+  return !!grp && !grp.closed && !grp.left && !!S.wallet && mayBan(grp, S.wallet.address, user);
+}
+function canManageRole(grp, user) {
+  return !!grp && !grp.closed && !grp.left && !!S.wallet && groupRole(grp, S.wallet.address) === 'admin' &&
+    user !== S.wallet.address && !isGroupBanned(grp, user);
+}
+function roleButtons(grp, user) {
+  if (!canManageRole(grp, user)) return '';
+  const role = groupRole(grp, user);
+  return [['role-admin', 'admin', 'Make admin'], ['role-moderator', 'moderator', 'Make moderator'],
+    ['role-member', '', 'Remove role']].filter(([, r]) => r !== role)
+    .map(([type, , label]) => '<button type="button" class="btn secondary" data-group-action="' + type +
+      '" data-user="' + esc(user) + '" ' + (S.groupBusy ? 'disabled' : '') + '>' + label + '</button>').join('');
+}
+function leaveCandidates(grp) {
+  const users = new Set([...(grp.members || []), ...(grp.admins || []), ...(grp.mods || [])]);
+  if (grp.isPublic) {
+    for (const m of S.messages) {
+      if (m.isGroup && m.peerAddr === grp.addr && !(grp.departed || []).includes(m.from)) users.add(m.from);
+    }
+  }
+  return [...users].filter(u => u !== S.wallet.address && !isGroupBanned(grp, u));
+}
+function nextGroupAction(grp, a) {
+  const me = S.wallet.address;
+  let next = { ...grp, admins: [...(grp.admins || [])], mods: [...(grp.mods || [])], members: [...(grp.members || [])] };
+  if (a.type === 'avatar') {
+    if (groupRole(grp, me) !== 'admin') throw new Error('Only a group admin can change the group avatar.');
+    next.av = a.avatar || null;
+  } else if (a.type.startsWith('role-')) {
+    if (!canManageRole(grp, a.user)) throw new Error('Only a group admin can change roles.');
+    next.admins = next.admins.filter(u => u !== a.user);
+    next.mods = next.mods.filter(u => u !== a.user);
+    if (a.type === 'role-admin') next.admins.push(a.user);
+    if (a.type === 'role-moderator') next.mods.push(a.user);
+    if (!next.admins.length) throw new Error('The group must have an admin.');
+  } else if (a.type === 'reject') {
+    if (!mayApprove(grp, me)) throw new Error('Only an admin or moderator can reject join requests.');
+  } else if (a.type === 'leave') {
+    if (grp.isDefault) throw new Error('You cannot leave the general group.');
+    const role = groupRole(grp, me);
+    next = stateWithoutUser(grp, me);
+    next.admins = [...next.admins];
+    next.mods = [...next.mods];
+    if (role === 'admin' && !next.admins.length) {
+      if (!a.user || !leaveCandidates(grp).includes(a.user)) throw new Error('Choose another member to become admin.');
+      next.admins = [a.user];
+      next.mods = next.mods.filter(u => u !== a.user);
+    }
+    if (!grp.isPublic && role === 'admin') next = rotatedGroup(grp, next);
+  }
+  return next;
+}
+function signedLeaveNeeded(grp) {
+  const me = S.wallet.address;
+  if (grp.closed || isGroupBanned(grp, me)) return false;
+  if (!grp.isPublic && !grp.keys?.[grp.epoch]) return false;
+  return !!groupRole(grp, me) || (!grp.isPublic && (grp.members || []).includes(me));
+}
+async function startLeaveGroupInner() {
+  const grp = S.groups[S.activeGroup];
+  if (!grp || grp.isDefault || S.groupBusy) return;
+  try {
+    if (!grp.closed) await refreshGroupState(grp);
+    if (!signedLeaveNeeded(grp)) {
+      grp.left = true;
+      await saveGroups();
+      S.modal = null;
+      S.screen = 'chats';
+      setStatus('Left group ' + grp.name + ' ✓');
+      return;
+    }
+    const role = groupRole(grp, S.wallet.address);
+    if (role === 'admin' && grp.admins.length === 1 && !leaveCandidates(grp).length) {
+      await askGroupActionInner('close');
+      return;
+    }
+    await askGroupActionInner('leave');
+  } catch (err) { setStatus('Leave group failed: ' + (err.message || err), true); }
 }
 function moderationButton(grp, user) {
   if (!canModerate(grp, user)) return '';
@@ -1805,26 +2272,48 @@ function groupDeleteTx(grp, w = S.wallet) {
     memos: [{ type: utf8('OCD'), data: sealDeletion(w, grp.addr) }],
   };
 }
-async function askGroupAction(type, user = '') {
+async function askGroupActionInner(type, user = '', avatar = null) {
   const grp = S.groups[S.activeGroup];
   if (!grp || S.groupBusy) return;
   if (type === 'ban' || type === 'unban') { if (!canModerate(grp, user)) return; }
   else if (type === 'close' && !(grp.admins || []).includes(S.wallet.address)) return;
-  const action = { type, user, addr: grp.addr, fee: null, error: '' };
-  S.groupAction = action;
-  S.modal = 'group-action';
-  render();
+  else if (type === 'hide' && !grp.isDefault && signedLeaveNeeded(grp) &&
+           groupRole(grp, S.wallet.address) === 'admin' && grp.admins.length === 1) {
+    setStatus('You are the only admin. Use Leave group to transfer admin rights or delete the group.', true);
+    return;
+  }
+  const action = { type, user, addr: grp.addr, fee: null, error: '', ...(type === 'avatar' ? { avatar } : {}) };
+  const previousModal = S.modal;
+  const previousAction = S.groupAction;
   try {
     let res;
-    if (type === 'ban' && !grp.isPublic) {
-      const next = { ...grp, epoch: (grp.epoch || 1) + 1, members: (grp.members || []).filter(m => m !== user) };
-      res = await postGroupState(S.wallet, next, new Uint8Array(32), S.enhancedSecurity, { banUser: user, estimateOnly: true });
+    if (type === 'avatar' || type.startsWith('role-') || type === 'leave' || type === 'reject') {
+      const transfer = type === 'leave' && groupRole(grp, S.wallet.address) === 'admin' && grp.admins.length === 1;
+      if (transfer && !action.user) {
+        const candidates = leaveCandidates(grp);
+        action.user = candidates.find(u => groupRole(grp, u) === 'moderator') || candidates[0] || '';
+      }
+      const next = nextGroupAction(grp, action);
+      action.prepared = next;
+      const key = next.keys?.[next.epoch];
+      if (!key) throw new Error('You do not have the current encryption key for this group.');
+      res = await postGroupState(S.wallet, next, fromB64(key), S.enhancedSecurity, {
+        leave: type === 'leave', rejectUser: type === 'reject' ? user : null, estimateOnly: true,
+        rotate: next.epoch !== grp.epoch
+      });
+    } else if (type === 'ban' && !grp.isPublic) {
+      const next = { ...stateWithoutUser(grp, user), epoch: (grp.epoch || 1) + 1 };
+      res = await postGroupState(S.wallet, next, new Uint8Array(32), S.enhancedSecurity, { banUser: user, estimateOnly: true, rotate: true });
     } else if (type === 'ban' || type === 'unban') res = await postGroupBan(S.wallet, grp, user, type === 'ban', true);
     else if (type === 'close') res = await closeGroup(S.wallet, grp, true);
     else res = await submitInvoke(S.wallet, { ...groupDeleteTx(grp), estimateOnly: true });
     action.fee = res.fee;
   } catch (err) { action.error = err.message || String(err); }
-  if (S.groupAction === action && S.modal === 'group-action') render();
+  if (S.modal === previousModal && S.groupAction === previousAction && S.activeGroup === grp.addr) {
+    S.groupAction = action;
+    S.modal = 'group-action';
+    render();
+  }
 }
 function renderGroupAction() {
   const a = S.groupAction;
@@ -1834,8 +2323,10 @@ function renderGroupAction() {
   let title = '', text = '', extra = '', label = '';
   const ledger = 'Their transactions and messages remain on the Xahau ledger forever. A modified client can still read or post messages.';
   if (a.type === 'menu') {
-    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>' + user + '</h3>' +
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>' + user + roleHtml(grp, a.user) + '</h3>' +
       '<div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">' +
+      (a.message ? messageMenuItems(a.message) : '') +
+      roleButtons(grp, a.user) +
       (canModerate(grp, a.user) ? '<button type="button" class="btn key" data-group-action="' + (isGroupBanned(grp, a.user) ? 'unban' : 'ban') + '" data-user="' + esc(a.user) + '">' +
         (isGroupBanned(grp, a.user) ? 'Unban user' : 'Ban user') + '</button>' : '') +
       '<button type="button" class="btn secondary" id="btn-menu-hide-user">Hide user on this device</button>' +
@@ -1860,6 +2351,33 @@ function renderGroupAction() {
     title = 'Delete group for everyone?'; label = 'Delete for everyone';
     text = 'This permanently closes ' + esc(grp.name) + ' in Orbit Chat. The group disappears from every member\'s list and from the public catalog, and the app blocks new messages. This cannot be undone. Messages stay on the ledger forever. The ~1 XAH account reserve stays frozen because the group account is blackholed.' +
       (grp.isDefault ? ' This is the general Orbit Chat used by everyone.' : '');
+  } else if (a.type === 'avatar') {
+    title = 'Change group avatar?'; label = 'Change avatar';
+    text = 'This changes the avatar of ' + esc(grp.name) + ' for everyone with one signed group update.';
+  } else if (a.type.startsWith('role-')) {
+    const role = a.type === 'role-admin' ? 'admin' : a.type === 'role-moderator' ? 'moderator' : 'regular member';
+    title = 'Change role for ' + user + '?'; label = 'Change role';
+    text = user + ' will become ' + role + ' in ' + esc(grp.name) + '. ' + esc(ROLE_HELP);
+  } else if (a.type === 'reject') {
+    title = 'Reject join request?'; label = 'Reject request';
+    text = 'This rejects the join request from ' + user + ' for all admins and moderators of ' + esc(grp.name) + '.';
+  } else if (a.type === 'leave') {
+    title = 'Leave ' + esc(grp.name) + '?'; label = 'Leave group';
+    text = 'A signed group update will remove you from the group and remove your role. Your previous messages remain on the ledger forever.';
+    if (groupRole(grp, S.wallet.address) === 'admin' && grp.admins.length === 1) {
+      title = 'Transfer admin rights and leave';
+      label = 'Transfer and leave';
+      text = 'You are the only admin. Choose another member to become admin. One signed update will transfer admin rights and remove you from the group.';
+    }
+    if (!grp.isPublic && groupRole(grp, S.wallet.address) === 'admin') {
+      const n = new Set([...(grp.members || []), ...(grp.admins || []), ...(grp.mods || [])]);
+      n.delete(S.wallet.address);
+      for (const u of [...n]) if (isGroupBanned(grp, u)) n.delete(u);
+      text += ' The private group key will rotate. You will not receive the new key.';
+      if (n.size) extra = ' Plus about 0.00015–0.0015 XAH for each of ' + n.size + ' encrypted message(s) delivering the new key.';
+    } else if (!grp.isPublic) {
+      text += ' The private group key will not rotate; you retain the key you already have.';
+    }
   } else if (a.type === 'hide') {
     title = 'Delete group for me?'; label = 'Delete for me';
     text = 'This publishes an encrypted marker that hides ' + esc(grp.name) + ' on all your devices.' +
@@ -1870,31 +2388,66 @@ function renderGroupAction() {
     a.error ? 'Could not estimate the cost: ' + esc(a.error) : 'Estimating cost…';
   return '<div class="modal-bg" data-close-modal="1"><div class="modal" id="group-action-dialog"><h3>' + title + '</h3>' +
     '<p class="small muted" style="margin:10px 0">' + text + '</p>' +
+    (a.type === 'leave' && groupRole(grp, S.wallet.address) === 'admin' && grp.admins.length === 1
+      ? '<div class="card" id="leave-successors"><div class="small" style="margin-bottom:6px">New admin</div>' +
+        leaveCandidates(grp).map(u => '<button type="button" class="btn ' + (u === a.user ? 'key' : 'secondary') +
+          '" style="margin-bottom:6px;width:100%" aria-pressed="' + (u === a.user) + '" data-leave-successor="' + esc(u) + '"' +
+          (S.groupBusy ? ' disabled' : '') + '>' + esc(peerName(u)) + roleHtml(grp, u) + '</button>').join('') + '</div>' : '') +
+    (a.fee !== null && a.error ? '<div class="banner err" role="alert" style="margin:10px 0">Action failed: ' + esc(a.error) + '</div>' : '') +
     '<p class="small" id="group-action-cost" style="margin:10px 0">' + cost + '</p>' +
     '<div style="display:flex;gap:8px"><button type="button" class="btn secondary" id="btn-group-action-cancel" ' + (S.groupBusy ? 'disabled' : '') + '>Cancel</button>' +
     '<button type="button" class="btn key" id="btn-group-action-confirm" ' + (S.groupBusy || a.fee === null ? 'disabled' : '') + '>' + label + '</button></div></div></div>';
 }
-async function confirmGroupAction() {
+async function confirmGroupActionInner() {
   const a = S.groupAction;
   const grp = a && S.groups[a.addr];
   if (!grp || S.groupBusy || a.fee === null) return;
   const w = S.wallet;
+  a.error = '';
   if (a.type === 'ban' && !grp.isPublic) {
-    if (!canModerate(grp, a.user)) return;
-    S.modal = null;
+    if (!canModerate(grp, a.user)) {
+      setStatus('You do not have permission to ban this user.', true);
+      return;
+    }
+    const removed = await doRemoveMemberInner(grp, a.user, true);
+    S.modal = S.groups[a.addr]?.closed ? null : 'group-info';
     render();
-    await doRemoveMember(grp, a.user, true);
-    return;
+    return removed;
   }
   S.groupBusy = true;
   let locked = false;
   render();
   try {
     await lockHistory(); locked = true;
+    if (a.type !== 'hide') await refreshGroupState(grp);
     if (grp.closed) throw new Error('This group was deleted by an admin.');
     let res;
-    if (a.type === 'ban' || a.type === 'unban') {
-      if (!canModerate(grp, a.user)) throw new Error('Only a group admin can do this.');
+    if (a.type === 'avatar' || a.type.startsWith('role-') || a.type === 'leave' || a.type === 'reject') {
+      if (a.type === 'avatar' && a.avatar?.t === 'nft') {
+        if (a.avatar.o !== w.address || !await ownedToken(w.address, a.avatar.id))
+          throw new Error('Your wallet no longer owns this NFT.');
+      }
+      if (a.type === 'leave' && !signedLeaveNeeded(grp) &&
+          (grp.members || []).includes(w.address)) throw new Error('You cannot publish a leave update because you are banned or do not have the current key.');
+      const next = nextGroupAction(grp, a);
+      // Reuse the estimated rotation key when the underlying state has not changed.
+      if (a.prepared && a.prepared.epoch !== grp.epoch && next.epoch === a.prepared.epoch) {
+        next.keys = { ...grp.keys, [next.epoch]: a.prepared.keys[next.epoch] };
+      }
+      const key = next.keys?.[next.epoch];
+      if (!key) throw new Error('You do not have the current encryption key for this group.');
+      res = await postGroupState(w, next, fromB64(key), S.enhancedSecurity, {
+        leave: a.type === 'leave', rejectUser: a.type === 'reject' ? a.user : null,
+        rotate: next.epoch !== grp.epoch
+      });
+      const rotated = next.epoch !== grp.epoch;
+      applyLocalGroupState(grp, next);
+      if (a.type === 'reject') grp.requests = (grp.requests || []).filter(r => r.addr !== a.user);
+      if (a.type === 'leave') grp.left = true;
+      await saveGroups();
+      if (rotated) a.deliveryFailed = await distributeGroupKey(grp);
+    } else if (a.type === 'ban' || a.type === 'unban') {
+      if (!canModerate(grp, a.user)) throw new Error('You do not have permission to ban or unban this user.');
       res = await postGroupBan(w, grp, a.user, a.type === 'ban');
       recordGroupBan(grp, a.user, a.type === 'ban', [res.ledger, res.index || 0]);
     } else if (a.type === 'close') {
@@ -1909,12 +2462,20 @@ async function confirmGroupAction() {
     S.balanceDrops -= Number(res?.fee || 0);
     await saveGroups();
     S.modal = null;
-    if (a.type === 'close' || a.type === 'hide') S.screen = 'chats';
+    if (a.type === 'close' || a.type === 'hide' || a.type === 'leave') S.screen = 'chats';
     else S.modal = 'group-info';
-    setStatus((a.type === 'ban' ? 'User banned' : a.type === 'unban' ? 'User unbanned' :
-      a.type === 'close' ? 'Group deleted for everyone' : 'Group deleted for you') + ' ✓ (' + exactXah(res.fee) + ')');
+    if (a.type === 'avatar') {
+      if (S.catalog) S.catalog = S.catalog.map(g => g.addr === grp.addr ? { ...g, av: grp.av } : g);
+      S.groupAvatarPicker = null;
+    }
+    const done = a.type === 'avatar' ? 'Group avatar changed' : a.type.startsWith('role-') ? 'Role changed' :
+      ({ ban: 'User banned', unban: 'User unbanned', close: 'Group deleted for everyone',
+         hide: 'Group deleted for you', leave: 'Left group ' + grp.name, reject: 'Join request rejected' })[a.type];
+    setStatus(done + ' ✓ (' + exactXah(res.fee) + ')' +
+      (a.deliveryFailed ? '. Could not send the new key to ' + a.deliveryFailed + ' member(s).' : ''), !!a.deliveryFailed);
   } catch (err) {
-    S.modal = 'group-info';
+    S.modal = 'group-action';
+    a.error = String(err.message || err);
     setStatus('Group action failed: ' + (err.message || err), true);
   } finally {
     if (locked) unlockHistory();
@@ -1922,24 +2483,612 @@ async function confirmGroupAction() {
     render();
   }
 }
+function displayedGroupMembers(grp) {
+  return [...new Set([...(grp.members || []), ...(grp.admins || []), ...(grp.mods || [])])];
+}
+function memberRow(grp, m) {
+  const isAdmin = groupRole(grp, S.wallet.address) === 'admin';
+  return '<div class="row group-member"' + (m !== S.wallet.address ? ' data-group-user="' + esc(m) + '"' : '') + '>' +
+    '<span class="mono person-label">' + avatarHtml(m, 'avatar-sm') + '<span>' + esc(peerName(m)) + '</span>' + roleHtml(grp, m) + '</span>' +
+    (m !== S.wallet.address ? '<button type="button" class="hide-chat" data-user-profile="' + esc(m) + '">Profile</button>' : '') +
+    (m !== S.wallet.address ? '<span class="member-actions">' +
+      (canManageRole(grp, m) ? '<button type="button" class="hide-chat" data-group-menu="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Roles</button>' : '') +
+      (isAdmin && groupRole(grp, m) !== 'admin' && (grp.members || []).includes(m) ? '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' : '') +
+      moderationButton(grp, m) + '</span>' : '') + '</div>';
+}
 function groupModerationInfo(grp, isAdmin) {
-  const users = new Set((grp.members || []));
+  const users = new Set(displayedGroupMembers(grp));
   for (const m of S.messages) if (m.isGroup && m.peerAddr === grp.addr) users.add(m.from);
-  const others = [...users].filter(u => !(grp.members || []).includes(u) && canModerate(grp, u) && !isGroupBanned(grp, u));
+  const others = [...users].filter(u => !displayedGroupMembers(grp).includes(u) && u !== S.wallet.address &&
+    (canModerate(grp, u) || canManageRole(grp, u)) && !isGroupBanned(grp, u));
   const banned = grp.banned || [];
-  return (isAdmin && others.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Other users who posted</div>' +
-      others.map(u => '<div class="row"><span class="mono person-label">' + avatarHtml(u, 'avatar-sm') + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+  return (mayApprove(grp, S.wallet.address) && others.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Other users who posted</div>' +
+      others.map(u => memberRow(grp, u)).join('') + '</div>' : '') +
     (banned.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Banned users (' + banned.length + ')</div>' +
-      banned.map(u => '<div class="row"><span class="mono person-label">' + avatarHtml(u, 'avatar-sm') + esc(peerName(u)) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
-    '<p class="small muted" style="margin:8px 0">A ban is signed by a group admin. Orbit Chat hides the banned user\'s past and future messages for everyone. Their transactions and messages remain on the ledger forever.</p>' +
+      banned.map(u => '<div class="row"><span class="mono person-label">' + avatarHtml(u, 'avatar-sm') + esc(peerName(u)) + roleHtml(grp, u) + '</span>' + moderationButton(grp, u) + '</div>').join('') + '</div>' : '') +
+    '<p class="small muted" style="margin:8px 0">A ban is signed by a group admin or moderator. Orbit Chat hides the banned user\'s past and future messages for everyone. Their transactions and messages remain on the ledger forever.</p>' +
     '<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">' +
     '<button type="button" class="btn secondary" data-group-action="hide" ' + (S.groupBusy ? 'disabled' : '') + '>Delete group (for me)</button>' +
     (isAdmin ? '<button type="button" class="btn key" data-group-action="close" ' + (S.groupBusy ? 'disabled' : '') + '>Delete group (for everyone)</button>' : '') + '</div>';
 }
 
+const PAYMENT_HELP = 'Sending XAH and tipping each cost one Payment transaction fee, in addition to the amount sent. Payments, destination tags and payment memos are public on Xahau. Tap + next to another user\'s message to tip its author.';
+
+function xah(drops) {
+  const n = Number(drops || 0);
+  const sign = n < 0 ? '-' : '';
+  const v = Math.abs(n);
+  return sign + (v / 1e6).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+}
+function paymentDrops(value) {
+  const s = String(value || '').trim().replace(',', '.');
+  if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(s)) throw new Error('Enter a valid XAH amount with up to 6 decimal places.');
+  const [whole, frac = ''] = s.split('.');
+  const drops = Number(whole || 0) * 1000000 + Number(frac.padEnd(6, '0'));
+  if (!Number.isSafeInteger(drops) || drops <= 0) throw new Error('Enter an amount greater than zero.');
+  return drops;
+}
+function knownPaymentGroups() {
+  return new Set([
+    DEFAULT_GROUP.addr, APP_ACCOUNT, BLACKHOLE_ADDR,
+    ...Object.keys(S.groups || {}),
+    ...(S.pendingGroups || []).map(p => p.addr),
+    ...(S.catalog || []).map(g => g.addr),
+  ]);
+}
+function isBlackholeAccount(addr, account) {
+  return knownPaymentGroups().has(addr) ||
+    !!(account && (Number(account.Flags || 0) & 0x00100000) && account.RegularKey === BLACKHOLE_ADDR);
+}
+function canTip(m) {
+  return !!m && !m.out && !!m.txHash && !!m.ledger && m.from !== S.wallet?.address &&
+    isValidAddress(m.from || '') && !knownPaymentGroups().has(m.from) &&
+    !(parseGroupControl(m.text));
+}
+
+function ledgerTip(entry) {
+  const tx = entry.tx || entry.tx_json || entry;
+  const meta = entry.meta;
+  if (!tx || tx.TransactionType !== 'Payment' || meta?.TransactionResult !== 'tesSUCCESS' ||
+      entry.validated === false || !tx.Destination || knownPaymentGroups().has(tx.Destination)) return null;
+  const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F5450')?.Memo?.MemoData;
+  if (!raw) return null;
+  try {
+    const o = JSON.parse(fromUtf8(fromHex(raw)));
+    const delivered = meta.delivered_amount ?? meta.DeliveredAmount ?? tx.Amount;
+    if (o.v !== 1 || typeof o.m !== 'string' || !/^[A-Fa-f0-9]{64}$/.test(o.m) ||
+        typeof delivered !== 'string' || !/^\d+$/.test(delivered) || Number(delivered) <= 0) return null;
+    const h = tx.hash || entry.hash;
+    if (!h) return null;
+    return { hash: h, from: tx.Account, to: tx.Destination, message: o.m.toUpperCase(), chat: o.c, drops: Number(delivered) };
+  } catch { return null; }
+}
+function mergeTips(list) {
+  if (!S.wallet) return false;
+  const map = new Map((S.tips || []).map(t => [t.hash, t]));
+  let changed = false;
+  for (const t of list) if (t && !map.has(t.hash)) { map.set(t.hash, t); changed = true; }
+  if (changed) S.tips = [...map.values()];
+  return changed;
+}
+function tipMarker(m) {
+  if (!m?.txHash) return '';
+  const tips = (S.tips || []).filter(t => {
+    if (t.message !== m.txHash.toUpperCase() || t.to !== m.from || knownPaymentGroups().has(t.to)) return false;
+    if (m.isGroup) return t.chat === m.peerAddr;
+    return new Set([t.from, t.to]).size === 2 &&
+      [t.from, t.to].every(a => a === S.wallet.address || a === m.peerAddr);
+  });
+  return tips.map(t => '<div class="tip-marker" title="Transaction ' + esc(t.hash) + '">💸 ' +
+    (t.from === S.wallet.address ? 'tipped ' : esc(peerName(t.from)) + ' tipped ') +
+    xah(t.drops) + ' XAH</div>').join('');
+}
+function tippableBubble(m, bubble) {
+  if (!m?.txHash || parseGroupControl(m.text)) return bubble;
+  return '<div class="tip-message-row' + (m.out ? ' own' : '') + '">' + bubble +
+    '<div class="message-actions"><button type="button" class="reply-button" data-reply-message="' + esc(m.txHash) +
+    '" aria-label="Reply" title="Reply">↩</button>' +
+    (canTip(m) ? '<button type="button" class="tip-plus" data-tip-plus="' + esc(m.txHash) + '" aria-label="Tip ' +
+      esc(peerName(m.from)) + '" aria-haspopup="menu" title="Tip">+</button>' : '') + '</div></div>';
+}
+function closeTipMenu() {
+  document.getElementById('tip-mini-menu')?.remove();
+}
+function openTipMenu(button) {
+  const h = button.getAttribute('data-tip-plus');
+  const current = document.getElementById('tip-mini-menu');
+  closeTipMenu();
+  if (current?.dataset.message === h) return;
+  const m = S.messages.find(x => x.txHash === h);
+  if (!canTip(m)) return;
+  const menu = document.createElement('div');
+  menu.id = 'tip-mini-menu';
+  menu.dataset.message = h;
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Tip ' + peerName(m.from));
+  menu.innerHTML = ['0.1', '0.5', '1', 'custom'].map(a =>
+    '<button type="button" role="menuitem" data-tip-amount="' + a + '">' +
+    (a === 'custom' ? 'Custom' : a + ' XAH') + '</button>').join('');
+  document.body.appendChild(menu);
+  const r = button.getBoundingClientRect();
+  const w = menu.offsetWidth, height = menu.offsetHeight;
+  let left = Math.min(window.innerWidth - w - 8, Math.max(8, r.left + r.width / 2 - w / 2));
+  let top = r.bottom + 6;
+  if (top + height > window.innerHeight - 8) top = Math.max(8, r.top - height - 6);
+  menu.style.left = left + 'px';
+  menu.style.top = top + 'px';
+}
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const plus = e.target.closest('[data-tip-plus]');
+  if (plus) { e.stopPropagation(); openTipMenu(plus); return; }
+  const amount = e.target.closest('[data-tip-amount]');
+  if (amount) {
+    const h = document.getElementById('tip-mini-menu')?.dataset.message;
+    closeTipMenu();
+    const m = S.messages.find(x => x.txHash === h);
+    if (!canTip(m)) return;
+    openPayment(m.from, { message: m.txHash, chat: m.isGroup ? m.peerAddr : m.peerAddr });
+    const a = amount.getAttribute('data-tip-amount');
+    if (a === 'custom') { document.getElementById('pay-amount')?.focus(); return; }
+    S.payment.amount = a;
+    render();
+    reviewPayment();
+    return;
+  }
+  if (!e.target.closest('#tip-mini-menu')) closeTipMenu();
+}, true);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeTipMenu(); });
+document.addEventListener('scroll', e => {
+  if (!(e.target instanceof Element) || !e.target.closest('#tip-mini-menu')) closeTipMenu();
+}, true);
+
+// Group members can also verify tips sent by other members from the recipient's ledger history.
+let groupTipsLoading = false;
+const groupTipScans = new Map();
+async function refreshGroupTips() {
+  if (groupTipsLoading || !S.wallet || S.screen !== 'group') return;
+  const w = S.wallet, g = S.activeGroup;
+  groupTipsLoading = true;
+  try {
+    const authors = [...new Set(S.messages.filter(m => m.isGroup && m.peerAddr === g).map(m => m.from))];
+    let changed = false;
+    for (const author of authors.slice(-20)) {
+      if (S.wallet !== w || S.screen !== 'group' || S.activeGroup !== g) break;
+      if (author === w.address) continue;
+      const key = w.address + ':' + author;
+      const prev = groupTipScans.get(key);
+      if (prev && Date.now() - prev.time < 30000) continue;
+      const r = await rpc('account_tx', {
+        account: author, ledger_index_min: prev?.ledger >= 0 ? prev.ledger : -1,
+        ledger_index_max: -1, limit: 100, forward: false,
+      });
+      if (S.wallet !== w) break;
+      if (!r.transactions) continue;
+      if (mergeTips(r.transactions.map(ledgerTip))) changed = true;
+      let ledger = prev?.ledger ?? -1;
+      for (const e of r.transactions) ledger = Math.max(ledger, position(e)[0]);
+      groupTipScans.set(key, { time: Date.now(), ledger });
+    }
+    if (changed && S.wallet === w) render(true);
+  } catch (err) { console.warn('Could not load group tips', err); }
+  finally { groupTipsLoading = false; }
+}
+
+function openPayment(recipient = '', tip = null) {
+  if (!S.wallet || groupFeedback || S.payment?.stage === 'sending') return;
+  if (S.pendingPayment) {
+    openPendingPayment();
+    return;
+  }
+  S.payment = { recipient, amount: '', tag: '', memo: '', tip, stage: 'form', error: '' };
+  S.modal = 'payment';
+  render();
+  if (!tip) {
+    refreshDirectory(S.store).then(() => updatePaymentSearch()).catch(() => {});
+  }
+}
+function paymentMatches(query) {
+  const q = normalizeSearch(String(query || '')).toLowerCase();
+  if (!q) return [];
+  const all = new Map();
+  for (const r of directory.values()) all.set(r.addr, r.addr);
+  for (const a of Object.keys(S.sessions || {})) all.set(a, a);
+  for (const m of S.messages) if (m.from) all.set(m.from, m.from);
+  return [...all.keys()].filter(a => a !== S.wallet.address &&
+    (a.toLowerCase().includes(q) || String(peerName(a) || '').toLowerCase().includes(q)))
+    .slice(0, 6);
+}
+function paymentSearchHtml() {
+  const p = S.payment;
+  if (!p || p.tip || p.stage !== 'form') return '';
+  const matches = paymentMatches(p.recipient);
+  if (!matches.length || (isValidAddress(p.recipient.trim()))) return '';
+  return matches.map(a => '<button type="button" class="pay-match" data-pay-recipient="' + esc(a) + '">' +
+    avatarHtml(a, 'avatar-sm') + '<span><b>' + esc(peerName(a)) + '</b><span class="mono muted">' + esc(a) + '</span></span></button>').join('');
+}
+function updatePaymentSearch() {
+  const el = document.getElementById('pay-search');
+  if (el) el.innerHTML = paymentSearchHtml();
+}
+async function paymentQuote(p) {
+  const w = S.wallet;
+  const destination = p.address;
+  const [sender, recipient, server] = await Promise.all([
+    rpc('account_info', { account: w.address, ledger_index: 'validated' }),
+    rpc('account_info', { account: destination, ledger_index: 'validated' }),
+    rpc('server_info', {}),
+  ]);
+  if (!sender.account_data) throw new Error('Your wallet is not activated.');
+  if (!recipient.account_data && recipient.error !== 'actNotFound')
+    throw new Error('Could not check the recipient account: ' + (recipient.error || 'unknown ledger error'));
+  if (!server.info?.validated_ledger) throw new Error('Could not read the Xahau reserve. Try again.');
+  const l = server.info.validated_ledger;
+  const baseReserve = Math.round(Number(l.reserved_base_xrp ?? 1) * 1e6);
+  const incReserve = Math.round(Number(l.reserved_inc_xrp ?? 0.2) * 1e6);
+  const account = recipient.account_data || null;
+  const blackhole = isBlackholeAccount(destination, account);
+  if (p.tip && blackhole) throw new Error('Tips can only be sent to users. This account is a black hole.');
+  const prepared = await prepareXahPayment(w, destination, p.drops, {
+    destinationTag: p.destinationTag, memo: p.memo, tip: p.tip,
+  });
+  const balance = Number(sender.account_data.Balance);
+  const reserve = baseReserve + incReserve * Number(sender.account_data.OwnerCount || 0);
+  const remaining = balance - p.drops - prepared.fee;
+  let problem = '';
+  if (remaining < reserve) problem = 'Not enough spendable XAH. Your account must keep its reserve of ' + xah(reserve) + ' XAH.';
+  if (!account && p.drops < baseReserve)
+    problem = 'This recipient account is not activated. Send at least ' + xah(baseReserve) + ' XAH to activate it.';
+  if (account && (Number(account.Flags || 0) & 0x00020000) && p.destinationTag == null)
+    problem = 'This recipient requires a destination tag.';
+  if (S.wallet !== w) throw new Error('Wallet changed.');
+  return { prepared, account, blackhole, balance, reserve, remaining, baseReserve,
+    available: remaining - reserve, problem };
+}
+async function reviewPayment() {
+  const p = S.payment;
+  if (!p || p.busy) return;
+  try {
+    let destination = p.recipient.trim();
+    if (!isValidAddress(destination)) {
+      const q = normalizeSearch(destination).toLowerCase();
+      const exact = paymentMatches(destination).filter(a =>
+        String(directory.get(a)?.nick || '').toLowerCase() === q ||
+        String(peerName(a) || '').toLowerCase() === q);
+      if (exact.length === 1) destination = exact[0];
+      else if (exact.length > 1) throw new Error('Several users have this nickname. Select the recipient from the list.');
+      else throw new Error('Enter a valid Xahau address or select a user by nickname.');
+    }
+    if (destination === S.wallet.address) throw new Error('Choose a recipient other than yourself.');
+    p.drops = paymentDrops(p.amount);
+    const tag = String(p.tag || '').trim();
+    if (tag && (!/^\d+$/.test(tag) || Number(tag) > 4294967295))
+      throw new Error('Destination tag must be a whole number from 0 to 4294967295.');
+    p.destinationTag = tag ? Number(tag) : null;
+    if (utf8(p.memo).length > 256) throw new Error('Memo is too long. Use at most 256 UTF-8 bytes.');
+    if (p.tip) {
+      const m = S.messages.find(x => x.txHash === p.tip.message);
+      if (!canTip(m) || m.from !== destination) throw new Error('Only the author of a message can receive a tip for it.');
+    }
+    p.address = destination;
+    p.busy = true; p.error = '';
+    render();
+    p.quote = await paymentQuote(p);
+    p.acceptedLoss = false;
+    p.stage = 'confirm';
+  } catch (err) { p.error = String(err.message || err); }
+  finally {
+    p.busy = false;
+    if (S.payment === p && S.modal === 'payment') render();
+  }
+}
+async function savePendingPayment(store, record) {
+  await store.put('meta', { key: 'pending-payment-v1:' + APP_ACCOUNT, record });
+  if (S.store === store) S.pendingPayment = record;
+}
+function openPendingPayment() {
+  const r = S.pendingPayment;
+  S.payment = { ...r.payment, stage: 'unknown', error: 'This payment has not been confirmed yet. Check its status before sending another payment.' };
+  S.modal = 'payment';
+  render();
+}
+async function finishPayment(p, result, w, store) {
+  if (result.status === 'success') {
+    p.stage = 'success'; p.error = '';
+    if (S.wallet === w) {
+      const t = ledgerTip(result.tx || {});
+      if (t) mergeTips([t]);
+      S.balanceDrops -= p.drops + p.quote.prepared.fee;
+    }
+  } else if (result.status === 'failed') {
+    p.stage = 'confirm'; p.error = 'Payment failed on Xahau: ' + (result.result || 'unknown error');
+  } else if (result.status === 'expired') {
+    p.stage = 'confirm'; p.error = 'The payment expired without being confirmed on Xahau. You can try again.';
+  } else {
+    p.stage = 'unknown';
+    return;
+  }
+  await savePendingPayment(store, null);
+}
+async function sendReviewedPayment() {
+  const p = S.payment;
+  if (!p || p.stage !== 'confirm' || p.busy) return;
+  if (p.quote.problem) return;
+  if (p.quote.blackhole && !p.acceptedLoss) {
+    p.error = 'Confirm that you understand the XAH will be lost.'; render(); return;
+  }
+  const w = S.wallet, store = S.store;
+  let locked = false, submitted = false;
+  p.busy = true; p.stage = 'sending'; p.error = '';
+  render();
+  try {
+    await lockHistory(); locked = true;
+    const fresh = await paymentQuote(p);
+    const acknowledged = p.acceptedLoss;
+    if ((fresh.blackhole && (!p.quote.blackhole || !acknowledged)) ||
+        fresh.prepared.fee > p.quote.prepared.fee || fresh.problem) {
+      p.quote = fresh;
+      p.acceptedLoss = false;
+      p.stage = 'confirm';
+      p.error = fresh.problem || 'The payment details changed. Review them and confirm again.';
+      return;
+    }
+    p.quote = fresh;
+    p.hash = fresh.prepared.hash;
+    const record = {
+      hash: fresh.prepared.hash, lastLedger: fresh.prepared.lastLedger,
+      payment: {
+        recipient: p.recipient, address: p.address, amount: p.amount, drops: p.drops,
+        tag: p.tag, memo: p.memo, tip: p.tip, hash: p.hash, acceptedLoss: p.acceptedLoss,
+        destinationTag: p.destinationTag,
+        quote: { ...fresh, prepared: { hash: fresh.prepared.hash, fee: fresh.prepared.fee, lastLedger: fresh.prepared.lastLedger } },
+      },
+    };
+    await savePendingPayment(store, record);
+    submitted = true;
+    const result = await submitXahPayment(fresh.prepared);
+    await finishPayment(p, result, w, store);
+    if (result.status === 'success') setStatus((p.tip ? 'Tip sent' : 'Payment sent') + ' ✓');
+  } catch (err) {
+    p.error = String(err.message || err);
+    if (submitted && !err.rejected) p.stage = 'unknown';
+    else {
+      p.stage = 'confirm';
+      try { await savePendingPayment(store, null); } catch {}
+    }
+  } finally {
+    if (locked) unlockHistory();
+    p.busy = false;
+    render();
+  }
+}
+async function checkPendingPayment() {
+  const p = S.payment;
+  if (!p || p.busy || !S.pendingPayment) return;
+  p.busy = true; render();
+  try {
+    const result = await checkXahPayment(S.pendingPayment);
+    await finishPayment(p, result, S.wallet, S.store);
+  } catch (err) { p.error = String(err.message || err); }
+  finally { p.busy = false; render(); }
+}
+function paymentExplorer(h) {
+  return '<div class="pay-hash"><div class="muted">Transaction hash</div><a href="https://test.bithomp.com/explorer/' +
+    esc(h) + '" target="_blank" rel="noopener noreferrer" class="mono">' + esc(h) + '</a></div>';
+}
+function renderPayment() {
+  const p = S.payment;
+  if (!p) return '';
+  const sending = p.stage === 'sending';
+  let body = '';
+  const error = p.error ? '<div class="banner err" role="alert" style="margin-top:10px">' + esc(p.error) + '</div>' : '';
+  if (p.stage === 'form') {
+    body = '<h3>' + (p.tip ? 'Tip ' + esc(peerName(p.recipient)) : 'Send XAH') + '</h3>' +
+      '<label class="label-field" for="pay-recipient">Recipient</label>' +
+      (p.tip ? '<div class="mono small" style="word-break:break-all">' + esc(p.recipient) + '</div>' :
+        '<input class="input" id="pay-recipient" data-pay-field="recipient" placeholder="Xahau address or nickname" autocomplete="off" value="' + esc(p.recipient) + '">' +
+        '<div id="pay-search">' + paymentSearchHtml() + '</div>') +
+      '<label class="label-field" for="pay-amount">Amount (XAH)</label>' +
+      '<input class="input" id="pay-amount" data-pay-field="amount" inputmode="decimal" placeholder="0.1" autocomplete="off" value="' + esc(p.amount) + '">' +
+      (!p.tip ? '<label class="label-field" for="pay-tag">Destination tag (optional)</label>' +
+        '<input class="input" id="pay-tag" data-pay-field="tag" inputmode="numeric" autocomplete="off" value="' + esc(p.tag) + '">' +
+        '<label class="label-field" for="pay-memo">Memo (optional, public)</label>' +
+        '<input class="input" id="pay-memo" data-pay-field="memo" maxlength="256" autocomplete="off" value="' + esc(p.memo) + '">' : '') +
+      error + '<div class="pay-buttons"><button type="button" class="btn secondary" data-pay="cancel">Cancel</button>' +
+      '<button type="button" class="btn" data-pay="review" ' + (p.busy ? 'disabled aria-busy="true"' : '') + '>' +
+      (p.busy ? '<span class="action-spinner"></span>Checking…' : 'Review') + '</button></div>';
+  } else if (p.stage === 'confirm' || sending) {
+    const q = p.quote;
+    body = '<h3>' + (p.tip ? 'Confirm tip' : 'Confirm payment') + '</h3>' +
+      '<div class="pay-amount">' + xah(p.drops) + ' XAH</div>' +
+      '<div class="pay-details"><div><span>To</span><b>' + esc(peerName(p.address)) + '<span class="mono">' + esc(p.address) + '</span></b></div>' +
+      '<div><span>Network fee</span><b>' + xah(q.prepared.fee) + ' XAH</b></div>' +
+      (p.destinationTag != null ? '<div><span>Destination tag</span><b>' + p.destinationTag + '</b></div>' : '') +
+      (p.memo ? '<div><span>Public memo</span><b>' + esc(p.memo) + '</b></div>' : '') +
+      '<div><span>Balance above reserve after payment</span><b>' + xah(q.available) + ' XAH</b></div></div>' +
+      (!q.account ? '<div class="banner err" id="pay-unactivated">This recipient account is not activated. It needs at least ' +
+        xah(q.baseReserve) + ' XAH (the account reserve) to activate.</div>' : '') +
+      (q.blackhole ? '<div class="pay-blackhole" role="alert"><b>Warning: this account is a black hole.</b> Nobody can ever withdraw from it, and the XAH will be lost forever.' +
+        '<label><input type="checkbox" id="pay-accept-loss" ' + (p.acceptedLoss ? 'checked ' : '') + (sending ? 'disabled ' : '') + '>I understand the XAH will be lost</label></div>' : '') +
+      (q.problem && q.problem !== p.error ? '<div class="banner err">' + esc(q.problem) + '</div>' : '') + error +
+      '<div class="pay-buttons"><button type="button" class="btn secondary" data-pay="' + (p.tip ? 'cancel' : 'back') + '" ' + (sending ? 'disabled' : '') + '>' +
+      (p.tip ? 'Cancel' : 'Back') + '</button><button type="button" class="btn ' + (q.blackhole ? 'key' : '') +
+      '" data-pay="send" ' + (sending || q.problem || (q.blackhole && !p.acceptedLoss) ? 'disabled' : '') +
+      (sending ? ' aria-busy="true"' : '') + '>' +
+      (sending ? '<span class="action-spinner"></span>Sending…' : 'Send ' + xah(p.drops) + ' XAH') + '</button></div>';
+  } else if (p.stage === 'success') {
+    body = '<h3>' + (p.tip ? 'Tip sent ✓' : 'Payment sent ✓') + '</h3><p>Sent ' + xah(p.drops) + ' XAH to ' +
+      esc(peerName(p.address)) + '.</p>' + paymentExplorer(p.hash) +
+      '<div class="pay-buttons"><button type="button" class="btn" data-pay="cancel">Done</button></div>';
+  } else {
+    body = '<h3>Payment not confirmed</h3>' + error + paymentExplorer(p.hash) +
+      '<div class="pay-buttons"><button type="button" class="btn secondary" data-pay="cancel">Close</button>' +
+      '<button type="button" class="btn" data-pay="check" ' + (p.busy ? 'disabled aria-busy="true"' : '') + '>' +
+      (p.busy ? '<span class="action-spinner"></span>Checking…' : 'Check status') + '</button></div>';
+  }
+  return '<div class="modal-bg" ' + (sending ? '' : 'data-close-modal="1"') + '><div class="modal" id="payment-dialog">' + body + '</div></div>';
+}
+function openUserProfile(addr) {
+  if (!addr || !S.wallet || groupFeedback) return;
+  S.userProfile = addr;
+  S.modal = 'user-profile';
+  render();
+}
+function renderUserProfile() {
+  const a = S.userProfile;
+  const grp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
+  return '<div class="modal-bg" data-close-modal="1"><div class="modal"><div class="line" style="gap:10px">' +
+    avatarHtml(a) + '<h3>' + esc(peerName(a)) + '</h3>' + (grp ? roleHtml(grp, a) : '') + '</div>' +
+    '<p class="mono small muted" style="word-break:break-all;margin:12px 0">' + esc(a) + '</p>' +
+    '<div style="display:flex;flex-direction:column;gap:8px">' +
+    (a !== S.wallet.address ? '<button type="button" class="btn" data-pay-open="' + esc(a) + '">Send XAH</button>' : '') +
+    '<button type="button" class="btn secondary" data-close-modal="1">Close</button></div></div></div>';
+}
+
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (!(el instanceof Element) || !S.payment) return;
+  const field = el.getAttribute('data-pay-field');
+  if (field) {
+    S.payment[field] = el.value;
+    if (field === 'recipient') updatePaymentSearch();
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target instanceof Element && e.target.id === 'pay-accept-loss' && S.payment) {
+    S.payment.acceptedLoss = e.target.checked;
+    render();
+  }
+});
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const open = e.target.closest('[data-pay-open]');
+  if (open) { openPayment(open.getAttribute('data-pay-open')); return; }
+  const profile = e.target.closest('[data-user-profile]');
+  if (profile) { openUserProfile(profile.getAttribute('data-user-profile')); return; }
+  const match = e.target.closest('[data-pay-recipient]');
+  if (match && S.payment) { S.payment.recipient = match.getAttribute('data-pay-recipient'); render(); return; }
+  const b = e.target.closest('[data-pay]');
+  if (!b || b.disabled || !S.payment) return;
+  const action = b.getAttribute('data-pay');
+  if (action === 'review') reviewPayment();
+  else if (action === 'send') sendReviewedPayment();
+  else if (action === 'check') checkPendingPayment();
+  else if (action === 'back') { S.payment.stage = 'form'; S.payment.error = ''; render(); }
+  else if (action === 'cancel' && S.payment.stage !== 'sending') { S.modal = null; S.payment = null; render(); }
+});
+
+async function copyMessageText(h) {
+  const m = S.messages.find(x => x.txHash === h);
+  if (!m) return;
+  const text = String(m.text || '');
+  let copied = false;
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); copied = true; }
+  } catch {}
+  if (!copied) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+    document.body.appendChild(area);
+    area.focus(); area.select();
+    try { copied = document.execCommand('copy'); } catch {}
+    area.remove();
+  }
+  document.getElementById('copy-toast')?.remove();
+  const toast = document.createElement('div');
+  toast.id = 'copy-toast';
+  toast.setAttribute('role', 'status');
+  toast.textContent = copied ? 'Copied' : 'Could not copy text';
+  document.body.appendChild(toast);
+  if (copied) { S.modal = null; render(); }
+  setTimeout(() => toast.remove(), 2000);
+}
+function renderMessageMenu() {
+  const m = S.messages.find(x => x.txHash === S.messageMenu);
+  if (!m) return '';
+  return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>Message</h3><div style="display:flex;flex-direction:column;gap:8px;margin-top:12px">' +
+    messageMenuItems(m.txHash) +
+    (!m.out ? '<button type="button" class="btn secondary" data-user-profile="' + esc(m.from) + '">View profile</button>' : '') +
+    '<button type="button" class="btn secondary" data-close-modal="1">Cancel</button></div></div></div>';
+}
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const b = e.target.closest('[data-copy-message]');
+  if (b) copyMessageText(b.getAttribute('data-copy-message'));
+});
+
+
+function replySnippet(text) {
+  return Array.from(String(text || '').split(/\r?\n/)[0]).slice(0, 80).join('');
+}
+function currentReply() {
+  const r = S.reply;
+  if (!r) return null;
+  if ((S.screen === 'group' && r.isGroup && S.activeGroup === r.chat) ||
+      (S.screen === 'chat' && !r.isGroup && S.activePeer === r.chat)) return r;
+  return null;
+}
+function messageMenuItems(h) {
+  return '<button type="button" class="btn secondary" data-copy-message="' + esc(h) + '">Copy text</button>' +
+    '<button type="button" class="btn secondary" data-reply-message="' + esc(h) + '">Reply</button>';
+}
+function replyBar() {
+  const r = currentReply();
+  if (!r) return '';
+  return '<div class="reply-bar" data-live="reply-bar"><div class="reply-quote"><b>Replying to ' + esc(r.a) +
+    '</b><span>' + esc(r.s) + '</span></div><button type="button" id="btn-cancel-reply" aria-label="Cancel reply">✕</button></div>';
+}
+function quoteHtml(m) {
+  if (!m.reply || !m.reply.h) return '';
+  const original = S.messages.find(x => x.txHash === m.reply.h && x.peerAddr === m.peerAddr && !!x.isGroup === !!m.isGroup);
+  if (original && (S.hiddenUsers[original.from] || (m.isGroup && isGroupBanned(S.groups[m.peerAddr], original.from) && !S.replyShowHidden))) {
+    return '<div class="reply-quote"><span>Original message is hidden</span></div>';
+  }
+  return '<button type="button" class="reply-quote" data-jump-message="' + esc(m.reply.h) + '"><b>' +
+    esc(original ? (original.out ? 'You' : peerName(original.from)) : (m.reply.a || 'Message')) +
+    '</b><span>' + esc(original ? replySnippet(original.text) : m.reply.s) + '</span></button>';
+}
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const reply = e.target.closest('[data-reply-message]');
+  if (reply) {
+    const m = S.messages.find(x => x.txHash === reply.getAttribute('data-reply-message'));
+    if (!m) return;
+    S.reply = {
+      h: m.txHash, s: replySnippet(m.unavailable ? 'Encrypted message' : m.text),
+      a: m.out ? 'You' : peerName(m.from),
+      chat: m.peerAddr, isGroup: !!m.isGroup,
+    };
+    S.modal = null;
+    render();
+    document.getElementById('inp-msg')?.focus();
+    return;
+  }
+  if (e.target.closest('#btn-cancel-reply')) {
+    S.reply = null; render(); return;
+  }
+  const jump = e.target.closest('[data-jump-message]');
+  if (jump) {
+    const h = jump.getAttribute('data-jump-message');
+    const el = document.querySelector('#msg-list [data-message="' + CSS.escape(h) + '"]');
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('reply-highlight');
+    void el.offsetWidth;
+    el.classList.add('reply-highlight');
+    setTimeout(() => el.classList.remove('reply-highlight'), 1800);
+  }
+});
+
 function renderModal() {
+  if (S.modal === 'payment') return renderPayment();
+  if (S.modal === 'user-profile') return renderUserProfile();
+  if (S.modal === 'message-menu') return renderMessageMenu();
   if (!S.modal) return '';
   if (S.modal === 'group-action') return renderGroupAction();
+  if (S.modal === 'group-avatar') return renderGroupAvatarPicker();
   if (S.modal === 'create-group') {
     return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>Create Group</h3>' +
       '<p class="small muted" style="margin:8px 0">Each group is its own Xahau account, permanently blackholed right after creation so nobody controls it.</p>' +
@@ -1960,7 +3109,7 @@ function renderModal() {
          S.catalogError ? '<div class="banner err">' + esc(S.catalogError) + '</div>' :
          (S.catalog.filter(g => !S.groups[g.addr]?.closed).map(g => {
            const joined = !groupUnavailable(S.groups[g.addr]);
-           return '<div class="card" style="margin-bottom:8px"><div class="line"><span class="name">' + esc(g.name) + '</span><span class="g-tag">Public</span></div>' +
+           return '<div class="card" style="margin-bottom:8px"><div class="line">' + groupAvatarHtml(g.addr, g.av) + '<span class="name">' + esc(g.name) + '</span><span class="g-tag">Public</span></div>' +
              '<div class="small muted" style="margin:4px 0">' + esc(g.desc || shortAddr(g.addr)) + '</div>' +
              '<button type="button" class="btn ' + (joined ? 'secondary' : '') + '" style="min-height:34px;padding:6px;font-size:12px" data-join-cat="' + esc(g.addr) + '">' + (joined ? 'Open group' : 'Join public group') + '</button></div>';
          }).join('') || '<p class="small muted center">No public groups found.</p>')) +
@@ -1989,7 +3138,11 @@ function renderModal() {
     const isAdmin = (grp.admins || []).includes(S.wallet.address);
     const link = makeInviteLink(grp);
     const hiddenList = Object.keys(S.hiddenUsers);
-    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><h3>' + esc(grp.name) + '</h3>' +
+    return '<div class="modal-bg" data-close-modal="1"><div class="modal"><div class="line" style="gap:10px">' + groupAvatarHtml(grp.addr, grp.av) + '<h3>' + esc(grp.name) + '</h3></div>' +
+      '<div style="margin-top:8px">' + (isAdmin && !grp.closed ? '<button type="button" class="btn secondary" id="btn-group-avatar" ' + (S.groupBusy ? 'disabled' : '') + '>Change group avatar</button>' : '') +
+      '<p class="small muted" id="group-avatar-help" style="margin:5px 0">' + GROUP_AVATAR_HELP + '</p></div>' +
+      '<div data-live="invite-outbox">' + inviteOutboxHtml(grp) + '</div>' +
+      '<div data-live="group-info-error">' + (S.errorMsg ? '<div class="banner err" style="margin-top:8px">' + esc(S.errorMsg) + '</div>' : '') + '</div>' +
       (grp.desc ? '<p class="small muted" style="margin:4px 0 8px">' + esc(grp.desc) + '</p>' : '') +
       '<div class="card"><div class="row"><span class="k">Type</span><span class="mono">' + (grp.isPublic ? 'Public (open)' : 'Private (encrypted)') + '</span></div>' +
       '<div class="row"><span class="k">Key epoch</span><span class="mono">#' + (grp.epoch || 1) + '</span></div>' +
@@ -1999,17 +3152,16 @@ function renderModal() {
         qrSvg(link, 160) +
         '<p class="small warn-text" style="margin:6px 0">Warning: anyone with this link or QR code can join and read this group.</p>' +
         '<button type="button" class="btn secondary" id="btn-copy-glink" style="min-height:36px;font-size:12px">Copy invite link</button></div>' : '') +
-      (isAdmin ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Invite member (1:1 encrypted)</div>' +
+      (mayInvite(grp, S.wallet.address) ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Invite member (1:1 encrypted)</div>' +
         '<input class="input" id="gi-addr" placeholder="Member Xahau address (r…)" autocomplete="off">' +
         '<button type="button" class="btn" id="btn-gi-send" style="margin-top:8px;min-height:38px;font-size:13px" ' + (S.groupBusy ? 'disabled' : '') + '>Send invite</button></div>' : '') +
-      (isAdmin && (grp.requests || []).length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Pending join requests (' + grp.requests.length + ')</div>' +
+      (mayApprove(grp, S.wallet.address) && (grp.requests || []).length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:6px">Pending join requests (' + grp.requests.length + ')</div>' +
         grp.requests.map(r => '<div class="row"><div><div class="mono">' + esc(peerName(r.addr)) + '</div>' + (r.note ? '<div class="small muted">' + esc(r.note) + '</div>' : '') + '</div>' +
           '<div style="display:flex;gap:4px"><button type="button" class="hide-chat" data-approve-req="' + esc(r.addr) + '">Approve</button><button type="button" class="hide-chat" data-reject-req="' + esc(r.addr) + '">Reject</button></div></div>').join('') +
         '</div>' : '') +
-      '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Members (' + (grp.members?.length || 0) + ')</div>' +
-      ((grp.members || []).map(m => '<div class="row"><span class="mono person-label">' + avatarHtml(m, 'avatar-sm') + esc(peerName(m)) + ((grp.admins || []).includes(m) ? ' · Admin' : '') + '</span>' +
-        (isAdmin && m !== S.wallet.address ? '<span style="display:flex;gap:4px">' + '<button type="button" class="hide-chat" data-remove-member="' + esc(m) + '" ' + (S.groupBusy ? 'disabled' : '') + '>Remove</button>' + moderationButton(grp, m) + '</span>' : '') + '</div>').join('') || '<p class="small muted">Open public group</p>') +
-      '</div>' +
+      '<div class="card" id="group-members" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Members (' + displayedGroupMembers(grp).length + ')</div>' +
+      (displayedGroupMembers(grp).map(m => memberRow(grp, m)).join('') || '<p class="small muted">Open public group</p>') +
+      '<p class="small muted" id="roles-help" style="margin-top:8px">' + esc(ROLE_HELP) + '</p></div>' +
       (hiddenList.length ? '<div class="card" style="margin-top:8px"><div class="small" style="font-weight:600;margin-bottom:4px">Hidden users (this device)</div>' +
         hiddenList.map(u => '<div class="row"><span class="mono">' + esc(peerName(u)) + '</span><button type="button" class="hide-chat" data-unhide-user="' + esc(u) + '">Unhide</button></div>').join('') + '</div>' : '') +
       '<p class="small muted" style="margin:8px 0">Messages cannot be deleted from the ledger; hiding a user only hides their messages on this device.</p>' +
@@ -2121,7 +3273,8 @@ const drafts = new Map();
 function currentView() {
   const target = S.screen === 'chat' ? S.activePeer : S.screen === 'group' ? S.activeGroup : '';
   const activeGrp = S.screen === 'group' ? S.groups[S.activeGroup] : null;
-  const moderation = activeGrp ? ':' + Number(isGroupBanned(activeGrp, S.wallet?.address)) + Number(groupUnavailable(activeGrp)) : '';
+  const moderation = activeGrp ? ':' + Number(isGroupBanned(activeGrp, S.wallet?.address)) + Number(groupUnavailable(activeGrp)) +
+    (S.modal === 'group-info' ? ':' + JSON.stringify([activeGrp.admins, activeGrp.mods, activeGrp.members, activeGrp.requests, activeGrp.banned]) : '') : '';
   return (S.wallet?.address || '') + ':' + S.screen + ':' + target + ':' + (S.modal || '') + ':' + (S.modal === 'join-group' ? S.joinTab : '') + moderation;
 }
 function messageDraftKey(peer) {
@@ -2147,7 +3300,125 @@ function clearDraft(id) {
   if (el) el.value = '';
 }
 
+let groupFeedback = null;
+let feedbackClick = null;
+let groupToast = null;
+let groupToastTimer = null;
+const feedbackSelector = '#btn-group-avatar-save,[data-group-action],[data-remove-member],[data-approve-req],[data-reject-req],[data-retry-invite],[data-leave-successor],#btn-gi-send,#btn-leave-group,#btn-group-action-confirm';
+
+document.addEventListener('click', e => {
+  if (!(e.target instanceof Element)) return;
+  const el = e.target.closest('button');
+  if (!el || !el.matches(feedbackSelector)) return;
+  if (groupFeedback || S.groupBusy) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    return;
+  }
+  const attrs = [...el.attributes].filter(a => a.name.startsWith('data-'));
+  const selector = el.id ? '#' + CSS.escape(el.id) :
+    attrs.map(a => '[' + a.name + '="' + CSS.escape(a.value) + '"]').join('');
+  feedbackClick = { selector };
+  setTimeout(() => { feedbackClick = null; }, 0);
+}, true);
+
+function applyGroupFeedback() {
+  let toast = document.getElementById('group-action-toast');
+  if (groupToast) {
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'group-action-toast';
+      document.body.appendChild(toast);
+    }
+    toast.className = 'banner ' + (groupToast.error ? 'err' : 'ok');
+    toast.setAttribute('role', groupToast.error ? 'alert' : 'status');
+    toast.textContent = groupToast.text;
+  } else if (toast) toast.remove();
+
+  if (!groupFeedback) return;
+  const el = groupFeedback.selector && document.querySelector(groupFeedback.selector);
+  if (!el) return;
+  const row = el.closest('.row') || el.closest('#leave-successors') ||
+    (el.id === 'btn-gi-send' || el.hasAttribute('data-retry-invite') ? el.closest('.card,.invite-retry') : null) ||
+    el.parentElement;
+  const buttons = new Set([el, ...(row ? row.querySelectorAll('button') : [])]);
+  if (el.closest('#group-action-dialog')) {
+    for (const b of el.closest('#group-action-dialog').querySelectorAll('button')) buttons.add(b);
+  }
+  for (const b of buttons) b.disabled = true;
+  el.setAttribute('aria-busy', 'true');
+  el.classList.add('action-progress');
+  const text = groupFeedback.label;
+  if (el.dataset.progress !== text || !el.querySelector('.action-spinner')) {
+    const width = el.getBoundingClientRect().width;
+    if (width) el.style.minWidth = width + 'px';
+    el.innerHTML = '<span class="action-spinner" aria-hidden="true"></span><span>' + esc(text) + '</span>';
+    el.dataset.progress = text;
+  }
+}
 function render(background = false) {
+  renderInner(background);
+  applyGroupFeedback();
+}
+async function withGroupFeedback(kind, label, fn) {
+  if (groupFeedback) return;
+  const clicked = feedbackClick;
+  feedbackClick = null;
+  const fallback = {
+    remove: '', confirm: '#btn-group-action-confirm', leave: '#btn-leave-group', invite: '#btn-gi-send'
+  };
+  groupFeedback = { selector: clicked?.selector || fallback[kind] || '', label };
+  groupToast = null;
+  clearTimeout(groupToastTimer);
+  S.errorMsg = '';
+  S.statusMsg = '';
+  render();
+  try {
+    return await fn();
+  } catch (err) {
+    S.errorMsg = String(err.message || err);
+    S.statusMsg = '';
+  } finally {
+    groupFeedback = null;
+    if (S.errorMsg) groupToast = { text: S.errorMsg, error: true };
+    else if (kind !== 'prepare' && S.statusMsg) groupToast = { text: S.statusMsg, error: false };
+    else if (kind === 'prepare' && S.modal === 'group-action' && S.groupAction?.error)
+      groupToast = { text: 'Could not prepare the action: ' + S.groupAction.error, error: true };
+    if (groupToast) {
+      groupToastTimer = setTimeout(() => { groupToast = null; applyGroupFeedback(); }, groupToast.error ? 10000 : 6000);
+    }
+    render();
+  }
+}
+function askGroupAction(type, user = '') {
+  const labels = { ban: 'Ban', unban: 'Unban', reject: 'Reject request', close: 'Delete group', hide: 'Delete group', leave: 'Leave group' };
+  return withGroupFeedback('prepare', S.modal === 'group-action' && type === 'leave' ? 'Selecting admin…' : 'Opening ' + (labels[type] ? labels[type].toLowerCase() + '…' : 'role…'),
+    () => askGroupActionInner(type, user));
+}
+function confirmGroupAction() {
+  const a = S.groupAction;
+  if (!a) return;
+  const labels = {
+    ban: 'Banning…', unban: 'Unbanning…', remove: 'Removing…', close: 'Deleting…', hide: 'Deleting…',
+    reject: 'Rejecting…', leave: a.user ? 'Transferring admin & leaving…' : 'Leaving…',
+    avatar: 'Changing avatar…',
+    'role-admin': 'Changing role…', 'role-moderator': 'Changing role…', 'role-member': 'Changing role…'
+  };
+  return withGroupFeedback('confirm', labels[a.type] || 'Saving…', () => confirmGroupActionInner());
+}
+function doRemoveMember(grp, targetAddr, ban = false) {
+  return withGroupFeedback('remove', ban ? 'Banning…' : 'Removing…', () => doRemoveMemberInner(grp, targetAddr, ban));
+}
+function doInviteMember(grp, targetAddr, approval = false, retry = false) {
+  return withGroupFeedback('invite', retry ? 'Retrying invite…' : approval ? 'Approving…' : 'Inviting…',
+    () => doInviteMemberInner(grp, targetAddr, approval, retry));
+}
+function startLeaveGroup() {
+  const p = withGroupFeedback('leave', 'Preparing to leave…', () => startLeaveGroupInner());
+  return p;
+}
+
+function renderInner(background = false) {
   const root = document.getElementById('app');
   let body = '';
   if (S.wallet && S.screen === 'group') {
@@ -2231,7 +3502,8 @@ function render(background = false) {
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
       '<div class="section" style="flex-wrap:wrap;gap:4px 12px"><span>Your chats &amp; groups</span><button type="button" class="help-link" id="btn-open-catalog" style="padding:0;font-size:11.5px">Public groups / Join</button><span id="chat-count" data-live="chat-count">' + convos.filter(c => !c.hidden).length + '</span></div>' +
       '<div class="scroll">' +
-      
+      '<div data-live="pending-groups">' + pendingGroupsHtml() + '</div>' +
+      '<div data-live="pending-invitations">' + pendingInvitationsHtml() + '</div>' +
       '<div id="conversation-results" data-live="conversations">' + conversationRows(convos) + '</div>' +
       '</div></div>' + renderNav('chats');
   } else if (S.screen === 'wallet') {
@@ -2247,6 +3519,7 @@ function render(background = false) {
         '<div class="row"><span class="k">Ratchet</span><span class="mono">Signal Double Ratchet</span></div>' +
         '<div class="row"><span class="k">AEAD</span><span class="mono">XChaCha20-Poly1305</span></div>' +
       '</div>' +
+      '<button type="button" class="btn" id="btn-wallet-send" data-pay-open="" style="margin-top:12px">' + (S.pendingPayment ? 'Check pending payment' : 'Send XAH') + '</button>' +
       '<form id="nick-form" class="card" style="margin-top:12px">' +
       '<label class="label-field" for="wallet-nick" style="margin-top:0">Public nickname (optional)</label>' +
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
@@ -2277,12 +3550,17 @@ function render(background = false) {
       ['Why older messages may be missing', 'The app changes encryption keys during a conversation and deletes old keys. Messages already decrypted are stored on that device. A new device discovers your chats automatically and shows a placeholder for messages it cannot decrypt. Messages received through the app account before direct delivery are available only if saved on that device or imported. Inside the xahauwin preview, browser storage may be unavailable; messages and encryption state may then be lost when the page closes.'],
       ['Saved history vs Enhanced security', 'Saved history is ON by default (Enhanced security switch OFF). In Saved history mode, each 1:1 pair establishes a one-time ML-KEM-768 secret combined with long-term X25519, and every message is encrypted once with a per-message key. Both sender and recipient can read full history on any device with just their wallet key. Warning: a stolen wallet key reveals all saved history. Turning ON Enhanced security switches to Signal Double Ratchet with forward secrecy and no ledger archive: old messages become unreadable on a new device, even by you. Your mode is inferred at login from your last sent message.'],
       ['Groups', 'Each group is its own Xahau account (~1 XAH permanently locked reserve) that is blackholed right after creation so nobody controls it. Group messages use Signal-style Sender Keys (XChaCha20-Poly1305) ratcheted per sender. When an admin removes a member, the group secret rotates to a new epoch and is redistributed to remaining members via 1:1 messages; removed members cannot read new messages. Public groups publish their key in the catalog and are readable by anyone. Invite links and QR codes contain the group key in the URL fragment; anyone with the link can join and read. Messages cannot be deleted from the ledger; Mute and Hide user are local to your device.'],
-      ['Bans and deleting groups', 'Admins can ban and unban users. A ban is signed by an admin and hides that user\'s past and future messages in Orbit Chat for everyone. Anyone can choose to show hidden messages locally. Banned users cannot send through Orbit Chat. Banning someone in a private group also removes them and rotates the key. An admin can delete a group for everyone; any member can delete it only for themselves on all their devices. None of these actions deletes anything from the ledger: transactions and messages remain there forever, the group account reserve stays frozen, and a modified client could still read or post messages.'],
+      ['Group roles', ROLE_HELP + ' Only admins can change roles. Orbit Chat verifies the signer of every group change and ignores unauthorized changes.'],
+      ['Bans and deleting groups', 'Admins and moderators can ban and unban users. A ban is signed by an admin or moderator and hides that user\'s past and future messages in Orbit Chat for everyone. Anyone can choose to show hidden messages locally. Banned users cannot send through Orbit Chat. Banning someone in a private group also removes them and rotates the key. An admin can delete a group for everyone; any member can delete it only for themselves on all their devices. None of these actions deletes anything from the ledger: transactions and messages remain there forever, the group account reserve stays frozen, and a modified client could still read or post messages.'],
       ['Hidden chats', 'Messages cannot be deleted from the Xahau ledger; they stay there permanently. After 5 days without a sent or received message, a chat is hidden automatically, based on ledger time and on every login. Any new message brings it back. Both lists show newest chats first. Hide and Unhide also work manually. Unhiding an old chat keeps it visible for 5 days on this device, or until 5 days after a newer message. Manual choices stay on this device; manual hiding can be transferred by export. They may be lost in the xahauwin preview, but automatic hiding still works. Hiding is free and separate from Keep history in ledger.'],
       ['Delete chat', 'Delete chat records an encrypted marker on the ledger, removing the chat from both lists on every device after syncing. It costs one transaction, currently about 0.0031 XAH. Messages remain on the ledger forever. Sending or receiving a new message restores the chat with its full history. Use search or + New chat to write again.'],
       ['Export and import', 'Wallet & Settings exports this device’s messages, including received ones, and encryption state as encrypted backup data. Import the file or paste the data on another device with the same wallet key; the embedded xahauwin page uses copy and paste. Export and import are free.'],
+      ['Send XAH and tips', PAYMENT_HELP],
       ['Avatars', 'Avatars show the NFT, Gravatar or identicon you choose; if none is chosen, the app tries an owned NFT, then Gravatar, then an identicon generated from the address. If your chosen NFT is no longer yours or Gravatar is unavailable, an identicon replaces it. Loading NFT images or Gravatar contacts the server hosting the image. Changing your avatar costs one registration fee.'],
       ['Public nickname', 'Optional and non-unique. Everyone can see it with the end of your address, such as MAG·Vr. Change or remove it in Wallet & Settings by publishing a new registration. Private nicknames stay on your device unless exported. Nickname search covers recent app transactions; use a full address to find anyone else.'],
+      ['Messages and replies', 'Tap ↩ next to a message, or long-press the message (right-click on desktop) and choose Reply. The original message reference and a short excerpt are encrypted with your reply; older versions of Orbit Chat show only the reply text. Tap the quote to go to the original message. The same menu contains Copy text. Copying is free; sending a reply costs a normal message fee.'],
+      ['Payments', 'Use Send XAH in Wallet & Settings, on a user profile, or in a direct chat. You can enter an address or search for a nickname and add an optional destination tag and public memo. A new recipient needs at least the account reserve, currently 1 XAH. Sending XAH to a group or another blackholed account loses it forever, and Orbit Chat requires an extra confirmation before doing so.'],
+      ['Unfinished group setup', 'Before funding a new group, Orbit Chat saves the setup on this device, encrypted for you. If setup fails, use Retry under Setup not finished in the chats list. Retry continues with the same group account and does not fund it again. Keep this browser data until setup is finished.'],
       ['Cost per message', 'Each message costs a Xahau transaction fee. A short message currently costs about 0.00024 XAH; a new encrypted conversation costs about 0.0015 XAH. Longer messages, archiving and network conditions can increase the fee. Reading messages costs nothing.'],
     ];
     body = '<div class="content"><div class="top"><h1>How it works</h1><button class="help-link" id="btn-help-back">Back</button></div>' +
@@ -2297,6 +3575,8 @@ function render(background = false) {
       avatarHtml(peer) +
       '<div data-live="chat-peer" style="flex:1;min-width:0"><div class="line"><span class="name" style="font-size:15px">' + esc(peerName(peer)) + '</span>' + ic('lock', 'lock') + '</div>' +
       '<div class="mono muted" style="font-size:10px;margin-top:2px">' + esc(shortAddr(peer)) + (sess ? ' · DR step ' + (sess.dhSteps || 0) : '') + '</div></div>' +
+      '<button type="button" class="hide-chat" data-pay-open="' + esc(peer) + '">Send XAH</button>' +
+      '<button type="button" class="hide-chat" data-user-profile="' + esc(peer) + '">Profile</button>' +
       '<button type="button" class="hide-chat" id="btn-delete-chat">Delete chat</button>' +
       '</div>' +
       banner +
@@ -2308,7 +3588,7 @@ function render(background = false) {
         if (ctrl && ctrl._oc === 'ginv') {
           const joined = !groupUnavailable(S.groups[ctrl.g]) && S.groups[ctrl.g].keys?.[ctrl.e] === ctrl.k;
           const declined = !!S.declinedInvites[m.txHash];
-          content = '<div class="inv-card"><div style="font-weight:600">📩 Group Invite: ' + esc(ctrl.n || 'Group') + '</div>' +
+          content = '<div class="inv-card"><div class="line" style="font-weight:600">' + invitationAvatar(ctrl) + '<span>📩 Group Invite: ' + esc(ctrl.n || 'Group') + '</span></div>' +
             (ctrl.d ? '<div class="small muted" style="margin-top:2px">' + esc(ctrl.d) + '</div>' : '') +
             '<div class="small muted" style="margin-top:4px">' + (ctrl.p ? 'Public group' : 'Private encrypted group') + ' · Epoch #' + ctrl.e + '</div>' +
             (!m.out ? (joined ? '<div class="small" style="color:#70e8b2;margin-top:6px">Joined ✓</div>' :
@@ -2318,11 +3598,13 @@ function render(background = false) {
         } else if (ctrl && ctrl._oc === 'gkey') {
           content = '<div class="small muted">🔑 Group key rotated for <b>' + esc(ctrl.n || shortAddr(ctrl.g)) + '</b> (epoch #' + ctrl.e + ')</div>';
         }
-        return '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '">' + content +
-          '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>' + (m.mode === 'saved' ? 'saved' : '#' + m.n + ' · ' + esc(m.dhShort)) + '</span><span class="ok">sealed ✓</span></div></div>';
+        return tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' +
+          (ctrl ? '' : ' data-message="' + esc(m.txHash) + '"') + '>' + quoteHtml(m) + content + tipMarker(m) +
+          '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>' + (m.mode === 'saved' ? 'saved' : '#' + m.n + ' · ' + esc(m.dhShort)) + '</span><span class="ok">sealed ✓</span></div></div>');
       }).join('') || '<div class="day">Send the first message to start an encrypted conversation.</div>') +
       '</div>' +
       '<div class="composer">' +
+      replyBar() +
       '<div id="emoji-panel">' + emojiPanel() + '</div>' +
       '<form class="compose" id="send-form"><input class="input msg-in" id="inp-msg" placeholder="Write an encrypted message…" autocomplete="off">' +
       '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
@@ -2338,7 +3620,7 @@ function render(background = false) {
     const iAmBanned = isGroupBanned(grp, S.wallet.address);
     body = '<div class="chathead">' +
       '<button class="back" id="btn-back">' + ic('back') + '</button>' +
-      '<div class="avatar">#</div>' +
+      groupAvatarHtml(grp.addr, grp.av) +
       '<div style="flex:1;min-width:0"><div class="line"><span class="name" style="font-size:15px">' + esc(grp?.name || 'Group') + '</span><span class="g-tag">' + (grp?.isPublic ? 'Public' : 'Group') + '</span></div>' +
       '<div class="mono muted" style="font-size:10px;margin-top:2px">' + (grp?.isPublic ? 'Public · readable by anyone' : (grp?.members?.length || 1) + ' members · epoch #' + (grp?.epoch || 1)) + '</div></div>' +
       '<button type="button" class="hide-chat" id="btn-group-info">Info</button>' +
@@ -2351,16 +3633,17 @@ function render(background = false) {
         : 'Encrypted with Signal-style Sender Keys (XChaCha20-Poly1305). Senders and times are public on Xahau.') + '</div></div>' +
       (bannedMsgs.length ? '<div class="small muted center" id="banned-note" style="margin:8px 0">Messages from banned users are hidden <button type="button" class="hide-u" data-reveal-banned="1">' + (showBanned ? 'Hide again' : 'Show anyway') + '</button></div>' : '') +
       ((msgs.map(m =>
-        '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' +
-        (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
-          (canModerate(grp, m.from) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
-        (m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc('You') + '</span></div>' : '') +
-        esc(m.text) +
-        '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>'
+        tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' + ' data-message="' + esc(m.txHash) + '"' + (!m.out ? ' data-group-user="' + esc(m.from) + '"' : '') + '>' + 
+        (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + roleHtml(grp, m.from) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
+          ((canModerate(grp, m.from) || canManageRole(grp, m.from)) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
+        (m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc('You') + roleHtml(grp, m.from) + '</span></div>' : '') +
+        quoteHtml(m) + esc(m.text) + tipMarker(m) +
+        '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>')
       ).join('') || '<div class="day">' + (bannedMsgs.length ? 'No visible messages in this group.' : 'No messages in this group yet.') + '</div>')) +
       '</div>' +
       '<div class="composer">' +
       (iAmBanned ? '<div class="banner err" id="banned-self" style="margin:6px 0">You are banned in this group. Orbit Chat blocks you from sending messages here.</div>' : '') +
+      replyBar() +
       '<div id="emoji-panel">' + emojiPanel() + '</div>' +
       '<form class="compose" id="group-send-form"><input class="input msg-in" id="inp-msg" placeholder="' + (iAmBanned ? 'You are banned in this group' : 'Write to group…') + '" autocomplete="off"' + (iAmBanned ? ' disabled' : '') + '>' +
       '<button class="emoji-btn" type="button" id="btn-emoji" aria-label="Emoji" aria-expanded="' + !!S.emojiOpen + '">😊</button>' +
@@ -2380,6 +3663,8 @@ function render(background = false) {
       const follow = isMessages && current.scrollHeight - current.scrollTop - current.clientHeight < 80;
       current.innerHTML = next.innerHTML;
       wirePeerLinks(current);
+      for (const el of current.querySelectorAll('[data-retry-invite]'))
+        el.onclick = () => retryGroupInvite(el.getAttribute('data-retry-invite'));
       if (current.id === 'avatar-settings') wireAvatarSettings();
       if (follow) current.scrollTop = current.scrollHeight;
     }
@@ -2405,6 +3690,7 @@ function render(background = false) {
 
   root.innerHTML = '<div class="phone">' + body + renderModal() + '</div>';
   for (const el of root.querySelectorAll('input[id]:not([type=file]):not([type=checkbox])')) {
+    if (el.id.startsWith('pay-')) continue;
     const key = draftKey(el.id);
     el.dataset.draftKey = key;
     if (el.id === 'inp-search') el.value = S.search;
@@ -2425,8 +3711,17 @@ function render(background = false) {
   if (ml) ml.scrollTop = follow || messageScroll === null ? ml.scrollHeight : messageScroll;
 }
 
+function retryGroupInvite(user) {
+  const grp = S.groups[S.activeGroup];
+  if (!grp) return;
+  const record = grp.inviteOutbox?.[user];
+  const approval = !!record?.approval && !(grp.members || []).includes(user) &&
+    (grp.requests || []).some(r => r.addr === user);
+  return doInviteMember(grp, user, approval, true);
+}
 function wireEvents() {
   wireAvatarSettings();
+  wireGroupAvatar();
   const on = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
   on('btn-create', 'click', async () => {
     try {
@@ -2575,22 +3870,24 @@ function wireEvents() {
   for (const el of document.querySelectorAll('[data-approve-req]')) {
     el.addEventListener('click', () => {
       const grp = S.groups[S.activeGroup];
-      if (grp) doInviteMember(grp, el.getAttribute('data-approve-req'));
+      if (grp) doInviteMember(grp, el.getAttribute('data-approve-req'), true);
     });
   }
   for (const el of document.querySelectorAll('[data-reject-req]')) {
-    el.addEventListener('click', async () => {
-      const grp = S.groups[S.activeGroup];
-      const addr = el.getAttribute('data-reject-req');
-      if (!grp) return;
-      grp.requests = (grp.requests || []).filter(r => r.addr !== addr);
-      grp.dismissedReq = [...new Set([...(grp.dismissedReq || []), addr])];
-      await saveGroups();
-      render();
+    el.addEventListener('click', () => askGroupAction('reject', el.getAttribute('data-reject-req')));
+  }
+  for (const el of document.querySelectorAll('[data-leave-successor]')) {
+    el.addEventListener('click', () => {
+      if (!S.groupBusy) askGroupAction('leave', el.getAttribute('data-leave-successor'));
     });
   }
   on('btn-group-action-confirm', 'click', confirmGroupAction);
-  on('btn-group-action-cancel', 'click', () => { if (!S.groupBusy) { S.modal = 'group-info'; render(); } });
+  on('btn-group-action-cancel', 'click', () => {
+    if (!S.groupBusy) {
+      S.modal = S.groupAction?.type === 'avatar' && S.groupAvatarPicker ? 'group-avatar' : 'group-info';
+      render();
+    }
+  });
   on('btn-menu-hide-user', 'click', async () => {
     const u = S.groupAction?.user;
     if (!u) return;
@@ -2600,15 +3897,10 @@ function wireEvents() {
     setStatus('Hid messages from ' + peerName(u) + ' on this device.');
     render();
   });
-  on('btn-leave-group', 'click', async () => {
-    const grp = S.groups[S.activeGroup];
-    if (!grp || grp.isDefault) return;
-    grp.left = true;
-    await saveGroups();
-    S.modal = null;
-    S.screen = 'chats';
-    setStatus('Left group ' + grp.name);
-  });
+  on('btn-leave-group', 'click', startLeaveGroup);
+  for (const el of document.querySelectorAll('[data-retry-invite]')) {
+    el.onclick = () => retryGroupInvite(el.getAttribute('data-retry-invite'));
+  }
   for (const el of document.querySelectorAll('[data-hide-user]')) {
     el.addEventListener('click', async () => {
       const u = el.getAttribute('data-hide-user');
@@ -2635,10 +3927,12 @@ function wireEvents() {
     if (isGroupBanned(grp, S.wallet.address)) { setStatus('You are banned in this group. Orbit Chat blocks you from sending messages here.', true); return; }
     clearDraft('inp-msg');
     S.sending = true;
+    const selectedReply = currentReply();
     setStatus('Encrypting & sealing group message…');
     try {
-      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages);
+      const { res, msg } = await sendGroupMessage(S.wallet, grp, txt, S.messages, selectedReply);
       await saveMessage(msg);
+      if (S.reply === selectedReply) S.reply = null;
       sortMessages();
       markRead(grp.addr);
       S.balanceDrops -= Number(res.fee || 0);
@@ -2738,7 +4032,7 @@ function wireEvents() {
   }
   for (const el of document.querySelectorAll('[data-close-modal]')) {
     el.addEventListener('click', e => {
-      if (e.target === el) { S.modal = null; render(); }
+      if (e.target === el && !groupFeedback) { S.modal = null; render(); }
     });
   }
 }

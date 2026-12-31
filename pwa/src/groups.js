@@ -1,16 +1,16 @@
 import {
-  APP_ACCOUNT, BLACKHOLE_ADDR, encodeAddress, generateWallet, isValidAddress,
-  utf8, fromUtf8, fromHex, toB64, fromB64, rpc,
+  APP_ACCOUNT, BLACKHOLE_ADDR, encodeAddress, concat, generateWallet, isValidAddress,
+  utf8, fromUtf8, fromHex, toHex, toB64, fromB64, rpc, walletFromSeed,
   submitInvoke, submitPayment, submitSetRegularKey, submitAccountSetFlag
 } from './xahau.js';
-import { history, position, param } from './directory.js';
+import { history, position, param, latestRegistration } from './directory.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { ripemd160 } from './ripemd160.js';
 import {
   groupEncrypt, groupDecrypt, sealGroupState, openGroupState,
   signGroupPayload, verifyGroupPayload
 } from './crypto.js';
-import { sealGroupSelf, openGroupSelf, sealNoteToPeer, openNoteFromPeer } from './archive.js';
+import { sealGroupSelf, openGroupSelf, sealNoteToPeer, openNoteFromPeer, sealRotationKey, openRotationKey } from './archive.js';
 
 export const DEFAULT_GROUP = {
   addr: 'r4djMiKF9v5at26HcMhsPfawheRTEmdYcz',
@@ -102,7 +102,11 @@ export function recoverCreatedGroupsFromOwn(wallet, ownEntries, groups) {
     if (!tx || entry.meta?.TransactionResult !== 'tesSUCCESS' || entry.validated === false) continue;
     if (tx.Account !== wallet.address || tx.TransactionType !== 'Invoke' || !tx.Destination) continue;
     if (param(tx, 'OP') !== OP_GST) continue;
-    const oca = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4341')?.Memo?.MemoData;
+    let oca = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4341')?.Memo?.MemoData;
+    const savedRotation = rotationBlob(tx);
+    if (!oca && savedRotation?.self.length) {
+      oca = Array.from(savedRotation.self, b => b.toString(16).padStart(2, '0')).join('');
+    }
     if (!oca) continue;
     try {
       const info = openGroupSelf(wallet, tx.Destination, fromHex(oca));
@@ -120,80 +124,207 @@ export function recoverCreatedGroupsFromOwn(wallet, ownEntries, groups) {
   return changed;
 }
 
-export async function createGroup(wallet, { name, desc, isPublic, enhancedSecurity }) {
+const pendingGroupsKey = 'pending-groups-v1:' + APP_ACCOUNT;
+
+export async function loadPendingGroups(store) {
+  return (await store.get('meta', pendingGroupsKey))?.items || [];
+}
+async function savePendingGroup(store, pending, remove = false) {
+  const items = (await loadPendingGroups(store)).filter(p => p.addr !== pending.addr);
+  if (!remove) items.push(pending);
+  await store.put('meta', { key: pendingGroupsKey, items: structuredClone(items) });
+}
+export async function removePendingGroup(store, pending) {
+  await savePendingGroup(store, pending, true);
+}
+
+async function creationAccount(addr) {
+  const r = await rpc('account_info', { account: addr, ledger_index: 'validated' });
+  if (r.account_data) return r.account_data;
+  if (r.error === 'actNotFound') return null;
+  throw new Error('Could not read the group account: ' + (r.error || 'unknown ledger error'));
+}
+
+// Returns the confirmed transaction, or null if no earlier transaction can still succeed.
+async function creationAttempt(previous) {
+  if (!previous?.hash) return null;
+  const t = await rpc('tx', { transaction: previous.hash });
+  if (t.validated) {
+    if (t.meta?.TransactionResult === 'tesSUCCESS')
+      return { hash: previous.hash, fee: Number((t.tx_json || t).Fee || 0) };
+    return null;
+  }
+  if (t.error && t.error !== 'txnNotFound')
+    throw new Error('Could not check an earlier setup transaction: ' + t.error);
+  const l = await rpc('ledger', { ledger_index: 'validated' });
+  const current = Number(l.ledger_index || l.ledger?.ledger_index);
+  if (!current) throw new Error('Could not check the current ledger. Try again.');
+  if (current <= previous.lastLedger + 5)
+    throw new Error('An earlier setup transaction is still awaiting confirmation. Retry shortly.');
+  return null;
+}
+
+export async function createGroup(wallet, { name, desc, isPublic, enhancedSecurity, store, pending = null }) {
   const cleanName = String(name || '').trim().slice(0, 32);
   const cleanDesc = String(desc || '').trim().slice(0, 80);
-  if (!cleanName) throw new Error('Enter a group name.');
-  const gw = generateWallet();
-  const secret = new Uint8Array(32);
-  crypto.getRandomValues(secret);
-  const secretB64 = toB64(secret);
+  if (!pending && !cleanName) throw new Error('Enter a group name.');
 
-  // 1. Activate group account (1 XAH reserve + 200 drops for blackholing)
-  const fundRes = await submitPayment(wallet, gw.address, 1000200);
-  // 2. Permanently blackhole the group account so nobody controls it
-  await submitSetRegularKey(gw, BLACKHOLE_ADDR);
-  await submitAccountSetFlag(gw, 4); // asfDisableMaster
-
-  // 3. Post admin-signed initial group state (epoch 1)
-  const stateObj = { n: cleanName, d: cleanDesc, admins: [wallet.address], members: [wallet.address] };
-  let ogsObj;
-  if (isPublic) {
-    const canon = JSON.stringify({ e: 1, pub: 1, ...stateObj });
-    ogsObj = { v: 1, e: 1, pub: 1, ...stateObj, sig: signGroupPayload(wallet, gw.address, 1, canon) };
+  let gw, secret, saved;
+  if (pending) {
+    saved = openGroupSelf(wallet, pending.addr, fromHex(pending.sealed));
+    gw = walletFromSeed(saved.groupSeed);
+    if (gw.address !== pending.addr) throw new Error('Saved group setup does not match its address.');
+    secret = fromB64(saved.k);
   } else {
-    const enc = sealGroupState(secret, gw.address, 1, stateObj);
-    ogsObj = { v: 1, e: 1, pub: 0, iv: enc.iv, ct: enc.ct, sig: signGroupPayload(wallet, gw.address, 1, enc.ct) };
+    gw = generateWallet();
+    secret = new Uint8Array(32);
+    crypto.getRandomValues(secret);
+    saved = { n: cleanName, d: cleanDesc, p: isPublic ? 1 : 0, k: toB64(secret), groupSeed: gw.seed, enhanced: !!enhancedSecurity };
+    pending = {
+      addr: gw.address, name: cleanName, isPublic: !!isPublic,
+      sealed: toHex(sealGroupSelf(wallet, gw.address, saved)), steps: {}, error: '',
+    };
   }
-  const gstMemos = [{ type: utf8('OGS'), data: utf8(JSON.stringify(ogsObj)) }];
-  if (!enhancedSecurity) {
-    gstMemos.push({
-      type: utf8('OCA'),
-      data: sealGroupSelf(wallet, gw.address, { g: gw.address, n: cleanName, d: cleanDesc, e: 1, k: secretB64, p: isPublic ? 1 : 0 }),
-    });
-  }
-  const gstRes = await submitInvoke(wallet, {
-    destination: gw.address,
-    hookParameters: [{ name: utf8('OP'), value: utf8('GST') }],
-    memos: gstMemos,
-  });
+  isPublic = !!pending.isPublic;
+  const secretB64 = toB64(secret);
+  const persist = async () => { if (store) await store.put('meta', {
+    key: pendingGroupsKey,
+    items: [...(await loadPendingGroups(store)).filter(p => p.addr !== pending.addr), structuredClone(pending)],
+  }); };
+  await persist();
 
-  // 4. If public, announce in app-account catalog (OP=GRP, validated by stateless hook)
-  let grpRes = null;
-  if (isPublic) {
-    const payload = JSON.stringify({ v: 1, g: gw.address, n: cleanName, d: cleanDesc, k: secretB64 });
-    grpRes = await submitInvoke(wallet, {
-      destination: APP_ACCOUNT,
-      hookParameters: [{ name: utf8('OP'), value: utf8('GRP') }],
-      memos: [{ type: utf8('OGR'), data: utf8(payload) }],
+  let fees = 0, reserveDrops = 0;
+  async function step(name, send) {
+    const previous = pending.steps[name];
+    const confirmed = await creationAttempt(previous);
+    if (confirmed) return confirmed;
+    const result = await send(async tx => {
+      pending.steps[name] = { hash: tx.hash, lastLedger: tx.lastLedger };
+      await persist();
     });
+    pending.steps[name] = { ...pending.steps[name], done: true };
+    fees += Number(result.fee || 0);
+    if (name === 'fund') reserveDrops = 1000200;
+    await persist();
+    return result;
   }
 
-  return {
-    group: {
-      addr: gw.address,
-      name: cleanName,
-      desc: cleanDesc,
-      isPublic: !!isPublic,
-      epoch: 1,
-      keys: { 1: secretB64 },
-      admins: [wallet.address],
-      members: [wallet.address],
-      muted: false,
-      hidden: false,
-      left: false,
-      lastLedger: -1,
-      requests: [],
-      dismissedReq: [],
-    },
-    fees: Number(fundRes.fee || 0) + Number(gstRes.fee || 0) + Number(grpRes?.fee || 0),
-    reserveDrops: 1000200,
-    txs: { fund: fundRes.hash, gst: gstRes.hash, grp: grpRes?.hash || null },
-  };
+  try {
+    // 1. Always use the same saved account. An existing account is never funded again.
+    let account = await creationAccount(gw.address);
+    let fundRes = { fee: 0, hash: pending.steps.fund?.hash || null };
+    if (!account) {
+      fundRes = await step('fund', onSubmit => submitPayment(wallet, gw.address, 1000200, onSubmit));
+      account = await creationAccount(gw.address);
+      if (!account) throw new Error('The funded group account is not visible yet. Retry shortly.');
+    }
+
+    // 2. Permanently blackhole the group account so nobody controls it.
+    if (account.RegularKey !== BLACKHOLE_ADDR && !(Number(account.Flags || 0) & 0x00100000)) {
+      await step('regularKey', onSubmit => submitSetRegularKey(gw, BLACKHOLE_ADDR, onSubmit));
+    }
+    account = await creationAccount(gw.address);
+    if (!account) throw new Error('The group account is not visible yet. Retry shortly.');
+    if (!(Number(account.Flags || 0) & 0x00100000)) {
+      if (account.RegularKey !== BLACKHOLE_ADDR) throw new Error('The group account is not ready to be blackholed.');
+      await step('disableMaster', onSubmit => submitAccountSetFlag(gw, 4, onSubmit));
+    }
+    account = await creationAccount(gw.address);
+    if (!account || account.RegularKey !== BLACKHOLE_ADDR || !(Number(account.Flags || 0) & 0x00100000))
+      throw new Error('Could not verify that the group account is blackholed. Retry shortly.');
+
+    // 3. Reuse the initial signed state if an earlier attempt reached the ledger.
+    const entries = await history(gw.address, { forward: true });
+    entries.sort((a, b) => beforePos(position(a), position(b)));
+    let gstRes = null;
+    for (const entry of entries) {
+      const tx = entry.tx || entry.tx_json;
+      if (!tx || entry.meta?.TransactionResult !== 'tesSUCCESS' || tx.Account !== wallet.address ||
+          tx.TransactionType !== 'Invoke' || tx.Destination !== gw.address || param(tx, 'OP') !== OP_GST) continue;
+      const st = readGroupState(tx);
+      const pk = signerMatches(tx);
+      if (!st || st.v !== 1 || st.e !== 1 || !pk || !st.sig || st.closed) continue;
+      try {
+        if (isPublic) {
+          if (st.pub === 1 && verifyGroupPayload(pk, gw.address, 1, publicCanon(st), st.sig) && (st.admins || []).includes(wallet.address))
+            gstRes = { hash: tx.hash || entry.hash, fee: 0 };
+        } else if (st.pub === 0 && verifyGroupPayload(pk, gw.address, 1, st.ct, st.sig)) {
+          const data = openGroupState(secret, gw.address, 1, st.iv, st.ct);
+          if ((data.admins || []).includes(wallet.address)) gstRes = { hash: tx.hash || entry.hash, fee: 0 };
+        }
+      } catch {}
+      if (gstRes) break;
+    }
+    if (!gstRes) {
+      const stateObj = { n: saved.n, d: saved.d, admins: [wallet.address], members: [wallet.address] };
+      let ogsObj;
+      if (isPublic) {
+        ogsObj = { v: 1, e: 1, pub: 1, ...stateObj };
+        ogsObj.sig = signGroupPayload(wallet, gw.address, 1, publicCanon(ogsObj));
+      } else {
+        const enc = sealGroupState(secret, gw.address, 1, stateObj);
+        ogsObj = { v: 1, e: 1, pub: 0, iv: enc.iv, ct: enc.ct, sig: signGroupPayload(wallet, gw.address, 1, enc.ct) };
+      }
+      const memos = [{ type: utf8('OGS'), data: utf8(JSON.stringify(ogsObj)) }];
+      if (!saved.enhanced) {
+        memos.push({
+          type: utf8('OCA'),
+          data: sealGroupSelf(wallet, gw.address, { g: gw.address, n: saved.n, d: saved.d, e: 1, k: secretB64, p: isPublic ? 1 : 0 }),
+        });
+      }
+      gstRes = await step('gst', onSubmit => submitInvoke(wallet, {
+        destination: gw.address,
+        hookParameters: [{ name: utf8('OP'), value: utf8('GST') }],
+        memos, onSubmit,
+      }));
+    }
+
+    // 4. If public, announce in the app-account catalog.
+    let grpRes = null;
+    if (isPublic) {
+      const payload = JSON.stringify({ v: 1, g: gw.address, n: saved.n, d: saved.d, k: secretB64 });
+      if (pending.steps.grp?.done) grpRes = { hash: pending.steps.grp.hash, fee: 0 };
+      else grpRes = await step('grp', onSubmit => submitInvoke(wallet, {
+        destination: APP_ACCOUNT,
+        hookParameters: [{ name: utf8('OP'), value: utf8('GRP') }],
+        memos: [{ type: utf8('OGR'), data: utf8(payload) }], onSubmit,
+      }));
+    }
+
+    return {
+      pending,
+      group: {
+        addr: gw.address, name: saved.n, desc: saved.d, isPublic: !!isPublic,
+        epoch: 1, keys: { 1: secretB64 }, admins: [wallet.address], members: [wallet.address],
+        muted: false, hidden: false, left: false, lastLedger: -1, requests: [], dismissedReq: [],
+      },
+      fees, reserveDrops,
+      txs: { fund: fundRes.hash, gst: gstRes.hash, grp: grpRes?.hash || null },
+    };
+  } catch (err) {
+    pending.error = String(err.message || err);
+    try { await persist(); } catch {}
+    throw err;
+  }
 }
 
 export const isGroupBanned = (grp, addr) => !!grp && (grp.banned || []).includes(addr);
 
+export function groupRole(grp, addr) {
+  if (!grp || !addr) return '';
+  if ((grp.admins || []).includes(addr)) return 'admin';
+  if ((grp.mods || []).includes(addr)) return 'moderator';
+  return '';
+}
+export function mayBan(grp, actor, user) {
+  const role = groupRole(grp, actor), target = groupRole(grp, user);
+  if (!isValidAddress(user) || actor === user || target === 'admin') return false;
+  if (role === 'admin') return true;
+  return role === 'moderator' && target === '';
+}
+export function mayInvite(grp, actor) {
+  return groupRole(grp, actor) === 'admin' || (!!grp && !grp.isPublic && groupRole(grp, actor) === 'moderator');
+}
 function banPayload(action, admin, user) {
   return JSON.stringify({ type: 'OrbitGroup-moderation-v1', action, admin, user });
 }
@@ -208,13 +339,16 @@ export function recordGroupBan(grp, user, banned, at) {
   if (banned) next.add(user); else next.delete(user);
   const changed = JSON.stringify([...next]) !== JSON.stringify(grp.banned || []);
   grp.banned = [...next];
-  if (banned) grp.requests = (grp.requests || []).filter(r => r.addr !== user);
+  if (banned) {
+    grp.requests = (grp.requests || []).filter(r => r.addr !== user);
+    if ((grp.mods || []).includes(user)) grp.mods = grp.mods.filter(m => m !== user);
+  }
   if (at) grp.modPos = at;
   return changed;
 }
 export async function postGroupBan(wallet, grp, user, banned, estimateOnly = false) {
-  if (!(grp.admins || []).includes(wallet.address)) throw new Error('Only a group admin can ban or unban users.');
-  if (!isValidAddress(user) || user === wallet.address || (grp.admins || []).includes(user)) throw new Error('Choose a valid user who is not a group admin.');
+  if (!['admin', 'moderator'].includes(groupRole(grp, wallet.address))) throw new Error('Only a group admin or moderator can ban or unban users.');
+  if (!mayBan(grp, wallet.address, user)) throw new Error('You cannot ban or unban this user with your role.');
   const action = banned ? 'BAN' : 'UNBAN';
   return submitInvoke(wallet, {
     destination: grp.addr,
@@ -224,30 +358,193 @@ export async function postGroupBan(wallet, grp, user, banned, estimateOnly = fal
   });
 }
 
-export async function postGroupState(wallet, grp, secretBytes, enhancedSecurity, { banUser = null, estimateOnly = false } = {}) {
-  const stateObj = { n: grp.name, d: grp.desc || '', admins: grp.admins, members: grp.members };
+function stateContent(st) {
+  return {
+    n: st.n, d: st.d, admins: st.admins, members: st.members,
+    ...(st.mods !== undefined ? { mods: st.mods } : {}),
+    ...(st.act !== undefined ? { act: st.act } : {}),
+    ...(st.av != null ? { av: st.av } : {}),
+  };
+}
+function publicCanon(st) {
+  return JSON.stringify({ e: st.e, pub: 1, ...stateContent(st) });
+}
+function withoutUser(grp, user) {
+  return {
+    admins: (grp.admins || []).filter(a => a !== user),
+    mods: (grp.mods || []).filter(a => a !== user),
+    members: (grp.members || []).filter(a => a !== user),
+  };
+}
+export function stateWithoutUser(grp, user) {
+  return { ...grp, ...withoutUser(grp, user) };
+}
+
+export async function postGroupState(wallet, grp, secretBytes, enhancedSecurity, { banUser = null, rejectUser = null, leave = false, estimateOnly = false, rotate = false } = {}) {
+  if (!leave && !groupRole(grp, wallet.address)) throw new Error('Only a group admin or moderator can change this group.');
+  const stateObj = {
+    n: grp.name, d: grp.desc || '', admins: grp.admins, members: grp.members,
+    ...((grp.mods || []).length || grp.mods !== undefined ? { mods: (grp.mods || []).filter(m => !grp.admins.includes(m)) } : {}),
+    ...(grp.av != null ? { av: grp.av } : {}),
+    ...(leave ? { act: { t: 'leave' } } : rejectUser ? { act: { t: 'reject', u: rejectUser } } : {}),
+  };
   let ogsObj;
   if (grp.isPublic) {
-    const canon = JSON.stringify({ e: grp.epoch, pub: 1, ...stateObj });
-    ogsObj = { v: 1, e: grp.epoch, pub: 1, ...stateObj, sig: signGroupPayload(wallet, grp.addr, grp.epoch, canon) };
+    ogsObj = { v: 1, e: grp.epoch, pub: 1, ...stateObj };
+    ogsObj.sig = signGroupPayload(wallet, grp.addr, grp.epoch, publicCanon(ogsObj));
   } else {
     const enc = sealGroupState(secretBytes, grp.addr, grp.epoch, stateObj);
-    ogsObj = { v: 1, e: grp.epoch, pub: 0, iv: enc.iv, ct: enc.ct, sig: signGroupPayload(wallet, grp.addr, grp.epoch, enc.ct) };
+    ogsObj = { v: 1, e: grp.epoch, pub: 0, iv: enc.iv, ct: enc.ct };
+    ogsObj.sig = signGroupPayload(wallet, grp.addr, grp.epoch, enc.ct);
   }
   const memos = [{ type: utf8('OGS'), data: utf8(JSON.stringify(ogsObj)) }];
-  if (!enhancedSecurity) {
+  const rotation = rotate && !grp.isPublic;
+  let blob;
+  if (!rotation && !enhancedSecurity) {
     memos.push({
       type: utf8('OCA'),
       data: sealGroupSelf(wallet, grp.addr, { g: grp.addr, n: grp.name, d: grp.desc || '', e: grp.epoch, k: toB64(secretBytes), p: grp.isPublic ? 1 : 0 }),
     });
   }
   if (banUser) memos.push(banMemo(wallet, grp, banUser, true));
+  if (rotation) {
+    // Store recovery copies in Blob because the combined Memos field is limited in size.
+    const recipients = [...new Set([...(grp.admins || []), ...(grp.mods || [])])].filter(u =>
+      u !== wallet.address && u !== banUser && !isGroupBanned(grp, u));
+    const copies = await Promise.all(recipients.map(async u => {
+      const reg = await latestRegistration(u);
+      if (!reg) throw new Error('Cannot save a recovery copy of the new group key: ' + u + ' is not registered.');
+      return sealRotationKey(reg.xPub, grp.addr, grp.epoch, wallet.address, u, secretBytes);
+    }));
+    const self = leave ? new Uint8Array(0) : sealGroupSelf(wallet, grp.addr,
+      { g: grp.addr, n: grp.name, d: '', e: grp.epoch, k: toB64(secretBytes), p: 0 });
+    blob = concat(utf8('OGK1'), new Uint8Array([self.length >> 8, self.length & 255]), self, ...copies);
+  }
   return submitInvoke(wallet, {
     destination: grp.addr,
     hookParameters: [{ name: utf8('OP'), value: utf8('GST') }],
     memos,
+    ...(blob ? { blob } : {}),
     estimateOnly,
   });
+}
+function rotationBlob(tx) {
+  if (!tx.Blob || !tx.Blob.startsWith('4F474B31')) return null;
+  try {
+    const b = fromHex(tx.Blob);
+    if (b.length < 6) return null;
+    const n = (b[4] << 8) | b[5];
+    if (b.length < 6 + n) return null;
+    return { self: b.slice(6, 6 + n), copies: b.slice(6 + n) };
+  } catch { return null; }
+}
+const sameList = (a = [], b = []) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+const validList = a => Array.isArray(a) && a.every(x => isValidAddress(x)) && new Set(a).size === a.length;
+
+export function receiveGroupKey(grp, from, ctrl) {
+  const candidates = grp.keyCandidates || [];
+  if (candidates.some(c => c.from === from && c.e === ctrl.e && c.k === ctrl.k)) return false;
+  if (grp.keys?.[ctrl.e] === ctrl.k && grp.stateEpoch >= ctrl.e) return false;
+  grp.keyCandidates = [...candidates, { from, e: ctrl.e, k: ctrl.k }];
+  grp.lastLedger = -1;
+  return true;
+}
+function decodeState(tx, grp, recovery = []) {
+  const st = readGroupState(tx);
+  if (!st || st.v !== 1 || !Number.isInteger(st.e) || st.e < 1 || st.closed === true) return null;
+  const pk = signerMatches(tx);
+  if (!pk || !st.sig) return null;
+  let data, receivedKey;
+  if (st.pub === 1) {
+    if (!verifyGroupPayload(pk, grp.addr, st.e, publicCanon(st), st.sig)) return null;
+    data = stateContent(st);
+  } else if (st.pub === 0 && st.iv && st.ct) {
+    if (!verifyGroupPayload(pk, grp.addr, st.e, st.ct, st.sig)) return null;
+    const keys = [];
+    if (grp.keys?.[st.e]) keys.push({ k: grp.keys[st.e], existing: true });
+    for (const c of grp.keyCandidates || []) if (c.e === st.e && c.from === tx.Account) keys.push(c);
+    for (const c of recovery) keys.push(c);
+    for (const c of keys) {
+      try {
+        data = openGroupState(fromB64(c.k), grp.addr, st.e, st.iv, st.ct);
+        if (!c.existing) receivedKey = c.k;
+        break;
+      } catch {}
+    }
+    if (!data) return keys.length ? null : { unreadable: true, e: st.e };
+  } else return null;
+  if (!data || !validList(data.admins) || !data.admins.length || !Array.isArray(data.members)) return null;
+  if (data.mods !== undefined && !validList(data.mods)) return null;
+  if (data.av != null) {
+    const a = data.av;
+    if (!(a.t === 'nft' && new RegExp('^[A-F0-9]{64}$','i').test(a.id || '') && isValidAddress(a.o)) &&
+        !(a.t === 'gravatar' && new RegExp('^[a-f0-9]{32}$').test(a.h || ''))) return null;
+    data = { ...data, av: a.t === 'nft' ? { t: 'nft', id: a.id, o: a.o } : { t: 'gravatar', h: a.h } };
+  }
+  return { e: st.e, ...data, mods: data.mods || [], receivedKey };
+}
+
+function readBan(tx, grpAddr) {
+  try {
+    const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4742')?.Memo?.MemoData;
+    if (!raw) return null;
+    const b = JSON.parse(fromUtf8(fromHex(raw)));
+    const pk = signerMatches(tx);
+    const banned = param(tx, 'OP') !== OP_UNBAN;
+    if (b?.v !== 1 || !isValidAddress(b.u) || !pk) return null;
+    return verifyGroupPayload(pk, grpAddr, 0, banPayload(banned ? 'BAN' : 'UNBAN', tx.Account, b.u), b.sig)
+      ? { user: b.u, banned } : null;
+  } catch { return null; }
+}
+
+function allowedTransition(grp, tx, next) {
+  const actor = tx.Account;
+  if (!(grp.admins || []).length) return !next.act;
+  if (next.e < (grp.stateEpoch || 0)) return false;
+  const role = groupRole(grp, actor);
+  if (JSON.stringify(next.av || null) !== JSON.stringify(grp.av || null)) {
+    if (role !== 'admin' || next.act) return false;
+    if (next.av?.t === 'nft' && next.av.o !== actor) return false;
+  }
+  const oldMembers = grp.members || [], oldMods = grp.mods || [], oldAdmins = grp.admins || [];
+  const curEpoch = grp.stateEpoch || grp.epoch || 1;
+  const sameSettings = next.n === grp.name && (next.d || '') === (grp.desc || '');
+
+  if (next.act?.t === 'leave') {
+    if (!sameSettings) return false;
+    if (next.members.includes(actor) || next.admins.includes(actor) || next.mods.includes(actor)) return false;
+    if (!sameList(next.members, oldMembers.filter(m => m !== actor))) return false;
+    const expectedMods = oldMods.filter(m => m !== actor);
+    let expectedAdmins = oldAdmins.filter(a => a !== actor);
+    if (role === 'admin' && !expectedAdmins.length) {
+      const added = next.admins;
+      if (added.length !== 1 || added[0] === actor || isGroupBanned(grp, added[0])) return false;
+      expectedAdmins = added;
+      if (!oldMembers.includes(added[0]) && !grp.isPublic) return false;
+    }
+    if (!sameList(next.admins, expectedAdmins)) return false;
+    if (!sameList(next.mods, expectedMods.filter(m => !expectedAdmins.includes(m)))) return false;
+    if (next.e !== (!grp.isPublic && role === 'admin' ? curEpoch + 1 : curEpoch)) return false;
+    return !isGroupBanned(grp, actor) && (role !== '' || oldMembers.includes(actor));
+  }
+  if (role === 'admin') return true;
+  if (role !== 'moderator' || !sameSettings || !sameList(next.admins, oldAdmins)) return false;
+
+  if (next.act?.t === 'reject') {
+    return next.e === curEpoch && sameList(next.members, oldMembers) && sameList(next.mods, oldMods);
+  }
+  if (next.act) return false;
+  const ban = readBan(tx, grp.addr);
+  if (ban?.banned) {
+    const u = ban.user;
+    return !grp.isPublic && mayBan(grp, actor, u) && next.e === curEpoch + 1 &&
+      sameList(next.mods, oldMods) && sameList(next.members, oldMembers.filter(m => m !== u));
+  }
+  if (next.e !== curEpoch || !sameList(next.mods, oldMods)) return false;
+  const added = next.members.filter(m => !oldMembers.includes(m));
+  if (grp.isPublic && !added.every(m => (grp.joinHistory || []).includes(m))) return false;
+  return added.length > 0 && oldMembers.every(m => next.members.includes(m)) &&
+    added.every(m => isValidAddress(m) && !isGroupBanned(grp, m));
 }
 
 function closePayload(grpAddr, e, admin) {
@@ -284,7 +581,7 @@ export function verifiedClose(tx, addr, admins) {
   return !!pk && verifyGroupPayload(pk, addr, st.e, closePayload(addr, st.e, tx.Account), st.sig);
 }
 
-export async function sendGroupMessage(wallet, grp, text, existingMsgs) {
+export async function sendGroupMessage(wallet, grp, text, existingMsgs, reply = null) {
   if (grp.closed) throw new Error('This group was deleted by an admin. You cannot send messages here.');
   if (grp.left) throw new Error('You left this group. Rejoin it before sending messages.');
   if (isGroupBanned(grp, wallet.address)) throw new Error('You are banned in this group. Orbit Chat blocks you from sending messages here.');
@@ -299,7 +596,7 @@ export async function sendGroupMessage(wallet, grp, text, existingMsgs) {
       nextN = Math.max(nextN, (m.n || 0) + 1);
     }
   }
-  const { envelope, mkFp } = groupEncrypt(fromB64(keyB64), grp.addr, epoch, wallet.address, nextN, clean);
+  const { envelope, mkFp } = groupEncrypt(fromB64(keyB64), grp.addr, epoch, wallet.address, nextN, clean, reply);
   const memoBytes = utf8(JSON.stringify(envelope));
   if (memoBytes.length > 1200) throw new Error('Group message is too long.');
   const res = await submitInvoke(wallet, {
@@ -316,6 +613,7 @@ export async function sendGroupMessage(wallet, grp, text, existingMsgs) {
       from: wallet.address,
       to: grp.addr,
       text: clean,
+      ...(reply ? { reply: { h: reply.h, s: reply.s, a: reply.a } } : {}),
       date: res.date || Math.floor(Date.now() / 1000) - 946684800,
       out: true,
       ledger: res.ledger,
@@ -345,12 +643,36 @@ export async function sendJoinRequest(wallet, groupAddr, adminXPub, noteText) {
 }
 
 export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailableSet = new Set()) {
-  const entries = await history(grp.addr, { forward: true, min: grp.lastLedger });
-  let maxLedger = grp.lastLedger;
+  // Rebuild once for groups saved by earlier versions.
+  if (grp.rolesVersion !== 2) {
+    grp.lastLedger = -1;
+  }
+  const full = !(grp.lastLedger >= 0);
+  const entries = await history(grp.addr, { forward: true, min: full ? -1 : grp.lastLedger });
+  let maxLedger = full ? -1 : grp.lastLedger;
   let stateChanged = false;
   let newMsgs = 0;
-
   entries.sort((a, b) => beforePos(position(a), position(b)));
+
+  if (full) {
+    grp.admins = grp.addr === DEFAULT_GROUP.addr ? [...DEFAULT_GROUP.admins] : [];
+    grp.mods = [];
+    grp.banned = [];
+    grp.stateEpoch = 0;
+    delete grp.modPos;
+    delete grp.rolePos;
+    delete grp.joinPos;
+    delete grp.missedPrivate;
+    delete grp.removedEpoch;
+    grp.joinHistory = [];
+    grp.roleTimeline = [];
+    grp.av = null;
+    grp.requests = [];
+    grp.closed = false;
+    grp.rolesVersion = 2;
+    stateChanged = true;
+  }
+
   for (const entry of entries) {
     const tx = entry.tx || entry.tx_json;
     if (!tx || entry.meta?.TransactionResult !== 'tesSUCCESS' || entry.validated === false) continue;
@@ -359,79 +681,80 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
     if (tx.TransactionType !== 'Invoke' || tx.Destination !== grp.addr) continue;
     const op = param(tx, 'OP');
     const h = tx.hash || entry.hash;
+    const at = [ledger, index];
+    const seenRole = grp.rolePos && beforePos(at, grp.rolePos) <= 0;
 
-    if (op === OP_GST && readGroupState(tx)?.closed === true) {
-      if (!grp.closed && verifiedClose(tx, grp.addr, grp.admins || [])) {
-        grp.closed = true;
-        stateChanged = true;
+    if (!seenRole && (op === OP_GST || op === OP_BAN || op === OP_UNBAN)) {
+      grp.rolePos = at;
+      stateChanged = true;
+      if (!grp.closed) {
+        const before = { admins: [...(grp.admins || [])], mods: [...(grp.mods || [])], isPublic: grp.isPublic };
+        const ban = readBan(tx, grp.addr);
+        const banAllowed = !!ban && mayBan(before, tx.Account, ban.user);
+        let acceptedState = op !== OP_GST;
+        if (op === OP_GST && readGroupState(tx)?.closed === true) {
+          acceptedState = false;
+          if (verifiedClose(tx, grp.addr, grp.admins || [])) grp.closed = true;
+        } else if (op === OP_GST) {
+          const outer = readGroupState(tx);
+          const recovery = [];
+          if (outer && outer.pub === 0 && id?.xPriv) {
+            const saved = rotationBlob(tx);
+            if (saved?.copies.length) {
+              try {
+                const k = openRotationKey(id, wallet.address, grp.addr, outer.e, tx.Account, saved.copies);
+                if (k) recovery.push({ k, e: outer.e, from: tx.Account });
+              } catch {}
+            }
+          }
+          const st = decodeState(tx, grp, recovery);
+          if (st?.unreadable) {
+            if (!(grp.admins || []).length) grp.missedPrivate = true;
+            else if (!grp.isPublic && groupRole(before, tx.Account) && st.e > (grp.stateEpoch || 1)) {
+              grp.removedEpoch = st.e;
+            }
+          } else if (st && (grp.isPublic === undefined || !!outer.pub === !!grp.isPublic)) {
+            if (grp.missedPrivate && !(grp.admins || []).length) {
+              // Later invitees receive only the current private key.
+              acceptedState = true;
+            } else acceptedState = allowedTransition(grp, tx, st);
+            if (acceptedState) {
+              // Keep decrypted recovery copies for any later verification of this signed state.
+              for (const c of recovery) {
+                if (!(grp.keyCandidates || []).some(x => x.e === c.e && x.from === c.from && x.k === c.k))
+                  grp.keyCandidates = [...(grp.keyCandidates || []), c];
+              }
+              delete grp.missedPrivate;
+              if (st.n) grp.name = st.n;
+              if (typeof st.d === 'string') grp.desc = st.d;
+              grp.admins = st.admins;
+              grp.mods = st.mods.filter(m => !st.admins.includes(m) && !isGroupBanned(grp, m));
+              grp.members = st.members;
+              grp.requests = (grp.requests || []).filter(r => !st.members.includes(r.addr) &&
+                !(st.act?.t === 'reject' && st.act.u === r.addr));
+              grp.av = st.av || null;
+              grp.stateEpoch = st.e;
+              grp.epoch = Math.max(grp.epoch || 1, st.e);
+              if (st.receivedKey && !grp.keys[st.e]) grp.keys[st.e] = st.receivedKey;
+              if (!grp.isPublic && !grp.keys[st.e]) grp.removedEpoch = st.e;
+              else if (!grp.isPublic && st.e >= grp.epoch) delete grp.removedEpoch;
+            }
+          }
+        }
+        if (ban && banAllowed && (acceptedState || (op === OP_GST && !grp.closed && decodeState(tx, grp)?.unreadable))) {
+          const st = op === OP_GST ? decodeState(tx, grp) : null;
+          if (!st?.act && (op !== OP_GST || ban.banned)) recordGroupBan(grp, ban.user, ban.banned, at);
+        }
+        const timeline = grp.roleTimeline || [];
+        const last = timeline[timeline.length - 1];
+        const roles = [grp.admins || [], grp.mods || []];
+        if (!last || JSON.stringify(last.slice(1)) !== JSON.stringify(roles)) {
+          grp.roleTimeline = [...timeline, [at, ...roles]];
+        }
       }
-      continue;
     }
     if (grp.closed) continue;
 
-    if (op === OP_GST) {
-      const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4753')?.Memo?.MemoData;
-      if (!raw) continue;
-      try {
-        const st = JSON.parse(fromUtf8(fromHex(raw)));
-        if (st?.v !== 1 || !Number.isInteger(st.e) || st.e < 1) continue;
-        // Verify sender is an authorized admin (or initial creator if admins empty)
-        if (grp.admins.length > 0 && !grp.admins.includes(tx.Account)) continue;
-        const pubKey = tx.SigningPubKey ? fromHex(tx.SigningPubKey) : null;
-        if (st.pub === 1) {
-          if (st.sig && pubKey) {
-            const canon = JSON.stringify({ e: st.e, pub: 1, n: st.n, d: st.d, admins: st.admins, members: st.members });
-            if (!verifyGroupPayload(pubKey, grp.addr, st.e, canon, st.sig)) continue;
-          }
-          if (st.e >= (grp.stateEpoch || 0)) {
-            if (st.n) grp.name = st.n;
-            if (typeof st.d === 'string') grp.desc = st.d;
-            if (Array.isArray(st.admins) && st.admins.length) grp.admins = st.admins;
-            if (Array.isArray(st.members)) grp.members = st.members;
-            grp.stateEpoch = st.e;
-            grp.epoch = Math.max(grp.epoch || 1, st.e);
-            stateChanged = true;
-          }
-        } else if (st.pub === 0 && st.iv && st.ct) {
-          if (st.sig && pubKey && !verifyGroupPayload(pubKey, grp.addr, st.e, st.ct, st.sig)) continue;
-          const keyB64 = grp.keys?.[st.e];
-          if (keyB64) {
-            const dec = openGroupState(fromB64(keyB64), grp.addr, st.e, st.iv, st.ct);
-            if (st.e >= (grp.stateEpoch || 0)) {
-              if (dec.n) grp.name = dec.n;
-              if (typeof dec.d === 'string') grp.desc = dec.d;
-              if (Array.isArray(dec.admins) && dec.admins.length) grp.admins = dec.admins;
-              if (Array.isArray(dec.members)) grp.members = dec.members;
-              grp.stateEpoch = st.e;
-              grp.epoch = Math.max(grp.epoch || 1, st.e);
-              delete grp.removedEpoch;
-              stateChanged = true;
-            }
-          } else if (st.e > (grp.epoch || 0)) {
-            grp.removedEpoch = st.e;
-            stateChanged = true;
-          }
-        }
-      } catch {}
-    }
-    if (op === OP_BAN || op === OP_UNBAN || op === OP_GST) {
-      const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F4742')?.Memo?.MemoData;
-      if (raw) {
-        try {
-          const b = JSON.parse(fromUtf8(fromHex(raw)));
-          const pk = tx.SigningPubKey ? fromHex(tx.SigningPubKey) : null;
-          const banned = op !== OP_UNBAN;
-          // Authorization is checked against the admins at this point in the ledger.
-          const authorized = (grp.admins || []).includes(tx.Account);
-          if (b?.v === 1 && isValidAddress(b.u) && pk && authorized &&
-              encodeAddress(ripemd160(sha256(pk))) === tx.Account &&
-              !(grp.admins || []).includes(b.u) &&
-              verifyGroupPayload(pk, grp.addr, 0, banPayload(banned ? 'BAN' : 'UNBAN', tx.Account, b.u), b.sig)) {
-            if (recordGroupBan(grp, b.u, banned, [ledger, index])) stateChanged = true;
-          }
-        } catch {}
-      }
-    }
     if (op === OP_GMSG) {
       if (seenTx.has(h) && !unavailableSet.has(h)) continue;
       const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F474D')?.Memo?.MemoData;
@@ -459,6 +782,7 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
           try {
             const dec = groupDecrypt(fromB64(keyB64), grp.addr, env.e, tx.Account, env);
             msg.text = dec.text;
+            if (dec.reply) msg.reply = dec.reply;
             msg.mkFp = dec.mkFp;
             delete msg.unavailable;
           } catch {}
@@ -467,6 +791,10 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
         newMsgs++;
       } catch {}
     } else if (op === OP_JOIN) {
+      if (grp.joinPos && beforePos(at, grp.joinPos) <= 0) continue;
+      grp.joinPos = at;
+      stateChanged = true;
+      if (!(grp.joinHistory || []).includes(tx.Account)) grp.joinHistory = [...(grp.joinHistory || []), tx.Account];
       if (tx.Account === grp.addr || isGroupBanned(grp, tx.Account)) continue;
       const dismissed = new Set(grp.dismissedReq || []);
       if (dismissed.has(tx.Account) || (grp.members || []).includes(tx.Account)) continue;
@@ -474,7 +802,7 @@ export async function syncGroup(wallet, id, grp, seenTx, saveMessage, unavailabl
       if (existing) continue;
       let note = '';
       const raw = (tx.Memos || []).find(m => m.Memo?.MemoType === '4F474A')?.Memo?.MemoData;
-      if (raw && (grp.admins || []).includes(wallet.address)) {
+      if (raw && groupRole(grp, wallet.address)) {
         try { note = openNoteFromPeer(id.xPriv, grp.addr, tx.Account, fromHex(raw)); }
         catch {
           try { const t = fromUtf8(fromHex(raw)); if (t.length <= 140 && /^[\x20-\x7e\u00a0-\uffff]+$/.test(t)) note = t; } catch {}
@@ -556,6 +884,7 @@ async function readCatalogNow(store, force = false) {
 }
 
 const closedCatalog = new Set();
+const catalogAvatars = new Map();
 export async function loadCatalog(store, force = false) {
   const items = await readCatalog(store, force);
   const visible = [];
@@ -566,25 +895,51 @@ export async function loadCatalog(store, force = false) {
       if (closedCatalog.has(item.addr)) return true;
       const entries = await history(item.addr, { forward: true });
       entries.sort((a, b) => beforePos(position(a), position(b)));
-      let admins = item.addr === DEFAULT_GROUP.addr ? [...DEFAULT_GROUP.admins] : [];
+      const catalogState = { admins: item.addr === DEFAULT_GROUP.addr ? [...DEFAULT_GROUP.admins] : [], mods: [], members: [], banned: [], stateEpoch: 0 };
       for (const entry of entries) {
         const tx = entry.tx || entry.tx_json;
         if (!tx || entry.meta?.TransactionResult !== 'tesSUCCESS' || entry.validated === false) continue;
-        if (tx.TransactionType !== 'Invoke' || tx.Destination !== item.addr || param(tx, 'OP') !== OP_GST) continue;
-        if (verifiedClose(tx, item.addr, admins)) {
+        if (tx.TransactionType !== 'Invoke' || tx.Destination !== item.addr) continue;
+        const op = param(tx, 'OP');
+        if (op === OP_JOIN) {
+          catalogState.joinHistory = [...(catalogState.joinHistory || []), tx.Account];
+          continue;
+        }
+        if (op === OP_BAN || op === OP_UNBAN) {
+          const ban = readBan(tx, item.addr);
+          if (ban && mayBan(catalogState, tx.Account, ban.user)) recordGroupBan(catalogState, ban.user, ban.banned);
+          continue;
+        }
+        if (op !== OP_GST) continue;
+        if (verifiedClose(tx, item.addr, catalogState.admins)) {
           closedCatalog.add(item.addr);
           return true;
         }
+        const catalogGroup = { addr: item.addr, isPublic: true, ...catalogState };
         const st = readGroupState(tx);
-        const pk = signerMatches(tx);
-        if (!st || st.v !== 1 || st.pub !== 1 || !pk || !st.sig) continue;
-        if (admins.length && !admins.includes(tx.Account)) continue;
-        const canon = JSON.stringify({ e: st.e, pub: 1, n: st.n, d: st.d, admins: st.admins, members: st.members });
-        if (verifyGroupPayload(pk, item.addr, st.e, canon, st.sig) && Array.isArray(st.admins) && st.admins.length) admins = st.admins;
+        if (!st || st.v !== 1 || st.pub !== 1) continue;
+        const next = decodeState(tx, catalogGroup);
+        if (next && !next.unreadable && allowedTransition(catalogGroup, tx, next)) {
+          Object.assign(catalogState, { n: next.n, name: next.n, d: next.d, desc: next.d,
+            admins: next.admins, mods: next.mods, members: next.members, stateEpoch: next.e, av: next.av || null });
+        }
       }
+      catalogAvatars.set(item.addr, catalogState.av || null);
       return false;
     }));
-    batch.forEach((item, j) => { if (!closed[j]) visible.push(item); });
+    batch.forEach((item, j) => { if (!closed[j]) visible.push({ ...item, av: catalogAvatars.get(item.addr) || null }); });
   }
   return visible;
+}
+
+export function inviteAuthorized(grp, from, at, epoch) {
+  if (!grp) return false;
+  const timeline = grp.roleTimeline || [];
+  let entry = null;
+  for (const t of timeline) {
+    if (at && beforePos(t[0], at) <= 0) entry = t;
+    else if (!at) entry = t;
+  }
+  const prior = entry ? { isPublic: grp.isPublic, admins: entry[1], mods: entry[2] } : grp;
+  return mayInvite(prior, from);
 }

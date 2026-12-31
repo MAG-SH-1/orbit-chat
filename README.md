@@ -26,7 +26,7 @@ Login and polling
   -> account_tx on the user's own wallet -> decrypt locally
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 21 chunks (`pwac1`–`pwac21`); see `pwa/manifest.json`.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores the bootstrap loader, which reassembles the chunks and checks their hash. The current testnet deployment uses 27 chunks (`pwac1`–`pwac27`); see `pwa/manifest.json`.
 - **Wallets.** The app creates an Ed25519 wallet in the browser or imports an existing Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
@@ -108,24 +108,56 @@ Opening the app inside the xahauwin page may leave only in-memory storage. Use *
 
 The creator funds a new Xahau account for each group, sets its regular key to `rrrrrrrrrrrrrrrrrrrrBZbvji`, disables its master key and discards the group's wallet key. The account can then only serve as a destination for group transactions, and the XAH sent to it cannot be recovered. Group members and administrators are recorded in Ed25519-signed group state transactions (`GST`, `OGS` memo), which the app verifies.
 
+Before funding a new group, the app saves its pending setup in local IndexedDB. The group secret and temporary group-wallet key are sealed for the creator. If setup is interrupted, the chats list shows **Setup not finished, Retry**. Retry resumes on the same device, checks earlier transactions, and continues with the same group account without funding it again. The temporary key is removed from the pending setup after the group is complete. Keep the browser's local data until setup finishes.
+
 Group messages are `GMSG` Invoke transactions (`OGM` memo) sent to the group account, so the app reads the group's own `account_tx` history. Each member has a Sender Key chain derived from the group secret, the group address, the key epoch and the sender's address. Messages use XChaCha20-Poly1305 with those values as authenticated data. Removing a member starts a new epoch with a new group secret, which is sent to the remaining members. A removed member can still read messages from earlier epochs whose keys they already have. Group accounts have no hook; the app itself checks signatures and membership.
+
+Every private group key rotation, including a ban or removal and an admin leaving, attaches encrypted recovery copies to the same group-state transaction. The rotating user, every remaining admin, and every remaining moderator can recover the new key from the ledger when signing in on a new device. These recovery copies are included in both history modes. An admin who leaves receives no copy of the new key.
 
 In Saved history mode, invitations and new group secrets are delivered as Saved history direct messages, and the admin's group state includes a copy of the secret sealed to the admin, so the group can be recovered with the wallet key. People who joined only through an invite link need that link again on a new device unless they also received the secret by an invitation.
 
 Four ways to join:
 
-1. **Admin invitation.** An encrypted direct message appears as a card with Accept and Decline buttons.
+1. **Admin or moderator invitation.** Admins can invite members to any group; moderators can invite members to private groups. An encrypted direct message appears as a card with Accept and Decline buttons, and incoming unanswered invitations appear under **Pending invitations** at the top of the chats list. The app checks that the recipient is registered before adding them. If sending the direct message fails, it retries automatically and checks whether an earlier attempt already reached the ledger. If it still fails, Group Info shows the error and a **Retry** button. Retrying does not publish another membership change if the member was already added.
 2. **Invite link or QR code.** The link or QR code contains the group secret. Anyone who gets it can join and read the group. In the embedded xahauwin view, paste the link into **Public groups / Join**.
-3. **Join request.** A `JOIN` transaction to the group account, with an optional note encrypted to the admin. The admin can approve it by sending an invitation, or reject it.
+3. **Join request.** A `JOIN` transaction to the group account, with an optional note encrypted to the admin. An admin or moderator can approve it by sending an invitation, or reject it with a signed group update.
 4. **Public catalog.** `GRP` transactions publish public groups to the app account. The catalog loads only when requested. Public group keys are public, so anyone can read those groups.
 
 Every user automatically joins the built-in public general chat **Orbit Chat** (`r4djMiKF9v5at26HcMhsPfawheRTEmdYcz`). Its public description is in `hook/default-group.json`; the key in that file is intentionally public and is not a wallet key.
 
+### Group roles and leaving
+
+Signed group state contains the existing admins and members lists and an optional mods list. Existing groups without mods continue to work.
+
+| Role | Permissions |
+| --- | --- |
+| Admin | Manage roles, edit group settings, send invitations, approve or reject join requests, ban or unban non-admin users, and delete the group. |
+| Moderator | Ban or unban regular members, approve or reject join requests, and invite members to private groups. Cannot delete the group, change roles, or edit group settings. |
+| Member | Send and read group messages. |
+
+Admins change roles from **Roles** in Group Info or from a member's message menu. Group messages and member lists show **Admin** or **Moderator** (**Админ** or **Модератор** when the interface language is Russian); regular members have no role label.
+
+Clients read group transactions in ledger order and verify the signature and the signer's role at that point. Unauthorized group updates, bans, unbans, approvals, closures, and key deliveries are ignored. These are checks in Orbit Chat; the blockchain itself does not prevent a modified client from posting transactions.
+
+Leaving works as follows:
+
+- A regular member of a public group leaves locally, at no cost.
+- Every member leaving a private group, and every admin or moderator leaving any group, publishes a signed update removing themselves.
+- If the last admin leaves, that same transaction appoints another member as admin. If no other members remain, the only option is to delete the group for everyone.
+- When a private group admin leaves, the group key rotates and the new key is sent to the remaining members. This costs one additional direct message per remaining member. When a moderator or regular member leaves a private group, they are removed from the signed state without rotating the key.
+- Public groups do not need key rotation because their keys are public.
+
+Ledger action buttons show progress and disable related buttons until the action finishes. A notification above the dialog reports success or an error.
+
+### Group avatars
+
+An admin can change the group avatar in **Group Info** with **Change group avatar**. The choices are a URIToken NFT owned by that admin, a Gravatar, or the default identicon generated from the group address. Each change publishes one signed `GST`. Clients show an NFT only while the admin who selected it still owns it on the ledger; otherwise they show the identicon. For Gravatar, the admin enters an email address and the transaction stores only its hash, never the email itself. Group avatars appear in the chat list, the group header, the public catalog, and invitation cards. Existing groups without an avatar use the default identicon.
+
 ### Group bans and deletion
 
-Group admins can ban or unban a user from a message's menu (or by long-pressing the message) and from Group Info. A ban publishes a signed `BAN` or `UNBAN` entry to the group account. Clients verify that a current admin signed it. Banned users' past and future messages are hidden for everyone, with an option to reveal them locally. The banned user sees a notice and cannot send through Orbit Chat. In a private group, banning also removes the user and rotates the key in the same transaction.
+Group admins and moderators can ban or unban a user from a message's menu (or by long-pressing the message) and from Group Info. A ban publishes a signed `BAN` or `UNBAN` entry to the group account. Clients verify that the signer had the required role at that point. Banned users' past and future messages are hidden for everyone, with an option to reveal them locally. The banned user sees a notice and cannot send through Orbit Chat. In a private group, banning also removes the user and rotates the key in the same transaction.
 
-An admin can delete a group for everyone by publishing a signed `GST` with `closed: true`. Clients remove the group from lists and the public catalog and block sending. Any member can delete a group only for themselves with an encrypted `DEL` marker, which persists across devices; for a private group this also means leaving. A new admin invitation or rejoining restores it. Rejoining by link or catalog after a personal deletion publishes an encrypted restore marker.
+An admin can delete a group for everyone by publishing a signed `GST` with `closed: true`. Clients remove the group from lists and the public catalog and block sending. A member can delete a group only for themselves with an encrypted `DEL` marker, which persists across devices. This personal marker hides the group; use **Leave group** to remove yourself from its signed state. The only admin must transfer admin rights or delete the group for everyone before leaving. A new admin invitation or rejoining restores it. Rejoining by link or catalog after a personal deletion publishes an encrypted restore marker.
 
 None of these actions removes transactions from the ledger. A modified client can still read or post messages. Closing a group leaves its account reserve frozen.
 
@@ -152,6 +184,18 @@ Without an explicit choice, Orbit Chat tries the saved NFT, then Gravatar based 
 
 Each avatar change costs one registration transaction fee. Loading and viewing avatars is free.
 
+## Payments, tips and replies
+
+Use **Send XAH** in Wallet & Settings, on another user's profile, or in a direct chat header. Enter a recipient address or search for a nickname, then enter the amount and an optional destination tag and memo. The confirmation screen shows the amount, network fee, recipient, and balance remaining above the reserve. An unactivated recipient must receive at least the current account reserve (1 XAH on testnet).
+
+Payments, destination tags, payment memos, and tips are public on Xahau. If the recipient is a known Orbit group, the general Orbit Chat account, or an account whose master key is disabled and whose regular key is the black-hole address, the app shows a red warning. Sending then requires checking **I understand the XAH will be lost**.
+
+The **+** next to another user's message opens a small menu with 0.1, 0.5, and 1 XAH and **Custom**. After confirmation, a direct Payment goes to the message author with a public OTP memo identifying the chat and message. Clients read successful tips from the ledger and show the tip under the message. Only users can receive tips.
+
+Long-press a message, or right-click it on desktop, to open its menu. **Copy text** is first and shows a **Copied** notification; **Reply** is second. Any moderation actions follow them.
+
+Replies work in group and direct chats. Tap **↩** next to a message to show a quote above the input, or cancel it with **✕**. The original transaction hash, author name, and a short excerpt are encrypted and authenticated in an optional rp field of the message envelope, using a key derived from that message's key. The main ciphertext keeps its existing format, so older clients ignore the optional field and display the reply text. Tapping a quote scrolls to and highlights the original message when it is loaded.
+
 ## Costs
 
 Approximate testnet figures. The wallet queries the fee before signing, and fees vary with transaction size and network load.
@@ -172,9 +216,19 @@ Approximate testnet figures. The wallet queries the fee before signing, and fees
 | Ban in a private group | One group-state transaction plus delivery of the new key to remaining members |
 | Delete group for everyone or for yourself | Current fee estimate shown in the confirmation dialog |
 | Change avatar (measured) | 0.004725–0.004770 XAH, one registration transaction |
+| Send XAH (measured) | 0.000041 XAH fee for a payment with destination tag and memo, plus the amount sent |
+| Tip a message author (measured) | 0.000157 XAH fee, plus the tip amount |
+| Reply in a group (measured) | 0.000421 XAH |
+| Reply in a direct chat (measured) | 0.000369 XAH |
+| Change a member's role (measured) | 0.000829–0.000866 XAH |
+| Ban in a private group and rotate its key (measured) | 0.001182 XAH, plus key delivery to remaining members (0.001741 XAH in the test) |
+| Last admin leaves and transfers a private group (measured) | 0.000730 XAH, plus key delivery (0.000407 XAH in the test) |
+| Set group avatar to NFT / Gravatar / identicon (measured) | 0.001027 / 0.000921 / 0.000457 XAH |
 | Read messages, mark as read, mute, hide/unhide chats, export/import | Free |
 | Publish one app chunk or the loader | About 0.0049 XAH per changed account |
 | Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |
+
+The 31 December 2026 testnet release, available at [orbitchat.cloud](https://orbitchat.cloud/), cost 6.735757 testnet XAH to publish: 6.6 XAH funded six new chunk accounts, and 0.135757 XAH paid transaction fees.
 
 Installing a hook costs substantially more than sending a message; the two hook installations during the direct-delivery change together cost about 1.86 testnet XAH. Combined encoded message and archive memos are limited to 980 bytes by the client, so legacy archived messages have less room for text.
 

@@ -40,6 +40,33 @@ export function openGroupSelf(w, groupAddr, data) {
   return JSON.parse(fromUtf8(open(w, 'ledger-archive-v1', data, utf8('OrbitChat-group-self-v1:' + w.address + ':' + groupAddr))));
 }
 
+// Compact recovery copy of a rotated group key, readable by one admin or moderator.
+const recoveryAad = (group, epoch, sender, recipient) =>
+  utf8(JSON.stringify(['OrbitGroup-recovery-v1', group, epoch, sender, recipient]));
+
+export function sealRotationKey(peerXPub, group, epoch, sender, recipient, key) {
+  const ephPriv = crypto.getRandomValues(new Uint8Array(32));
+  const ephPub = x25519.getPublicKey(ephPriv);
+  const aad = recoveryAad(group, epoch, sender, recipient);
+  const shared = hkdf(sha256, x25519.getSharedSecret(ephPriv, peerXPub), ephPub, aad, 32);
+  const nonce = crypto.getRandomValues(new Uint8Array(24));
+  return concat(decodeAddress(recipient), ephPub, nonce, xchacha20poly1305(shared, nonce, aad).encrypt(key));
+}
+export function openRotationKey(id, me, group, epoch, sender, data) {
+  const size = 124;
+  if (data.length % size !== 0) throw new Error('Invalid group key recovery data.');
+  for (let i = 0; i < data.length; i += size) {
+    const r = data.slice(i, i + size);
+    if (encodeAddress(r.slice(0, 20)) !== me) continue;
+    const ephPub = r.slice(20, 52);
+    const aad = recoveryAad(group, epoch, sender, me);
+    const shared = hkdf(sha256, x25519.getSharedSecret(id.xPriv, ephPub), ephPub, aad, 32);
+    const key = xchacha20poly1305(shared, r.slice(52, 76), aad).decrypt(r.slice(76));
+    if (key.length === 32) return toB64(key);
+  }
+  return null;
+}
+
 // Ephemeral X25519 sealed box for optional join-request note to group admin.
 export function sealNoteToPeer(peerXPub, groupAddr, senderAddr, text) {
   const ephPriv = new Uint8Array(32);
