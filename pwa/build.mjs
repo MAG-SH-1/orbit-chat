@@ -25,7 +25,8 @@ const res = await esbuild.build({
   plugins: [{
     name: 'orbit-network',
     setup(build) {
-      build.onResolve({ filter: /^\.\/network\.js$/ }, args => ({ path: '/workspace/lex125-msg/mvp/pwa/src/network.js', namespace: 'orbit-network' }));
+            build.onResolve({ filter: /^\.\/translation\/pins\.js$/ }, () => mainnet ? ({ path: "/workspace/lex125-msg/mvp/pwa/src/translation/pins-mainnet.js" }) : undefined);
+build.onResolve({ filter: /^\.\/network\.js$/ }, args => ({ path: '/workspace/lex125-msg/mvp/pwa/src/network.js', namespace: 'orbit-network' }));
       build.onLoad({ filter: /.*/, namespace: 'orbit-network' }, args => {
         const values = mainnet
           ? { IS_MAINNET: true, NETWORK_ID: 21337, NETWORK_NAME: 'Xahau Mainnet', XAMAN_NETWORK: 'XAHAU', EXPLORER_BASE: 'https://xahauwin.com', RPC_HTTP: 'https://xahau.network', RPC_WS: 'wss://xahau.network', START_LEDGER: deploy.startLedger, MAINNET_GROUP: deploy.group }
