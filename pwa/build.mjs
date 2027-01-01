@@ -271,6 +271,13 @@ h3{font-size:17px;font-weight:600;color:#fff}
 #mention-menu .mono{flex:none;font-size:11px}
 #payment-dialog .action-spinner{margin-right:6px}
 html body input,html body textarea,html body select{font-size:16px!important}
+.nav a.navbtn{text-decoration:none}
+.message-translation{margin-top:6px;font-size:13px;line-height:1.4}
+.message-translation .translation-label{border-top:1px solid #293d6b;padding-top:6px;color:#9bbcff;font-size:11px;margin-bottom:3px}
+.message-translation .translation-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:4px;color:#fff}
+.message-translation .translation-status{color:#b3c0df;font-size:12px}
+.message-translation progress{display:block;width:100%;min-width:120px;height:6px;margin-top:5px;accent-color:#638fff}
+.translate-link{display:inline-block;background:none;border:0;padding:4px 0;color:#a5c0ff;font:inherit;font-size:12px;text-decoration:underline;text-underline-offset:2px;cursor:pointer;touch-action:manipulation}
 `;
 
 bundle = (await minify(bundle, { compress: { passes: 3 }, mangle: true, format: { comments: false } })).code;

@@ -39,6 +39,7 @@ import {
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
+import { notificationLink, translationHtml } from './chat-tools.js';
 import {
   setAvatarAlias, setAvatarMainLookup, refreshAvatars, avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
   ownedToken, nftImage, decodeTokenUri
@@ -2546,7 +2547,7 @@ function renderNav(active) {
   return '<div class="nav">' +
     [['chats', 'chat', 'Chats'], ['wallet', 'wallet', 'Wallet']]
       .map(([id, icon, label]) => '<button class="navbtn ' + (active === id ? 'active' : '') + '" data-nav="' + id + '">' + ic(icon) + (id === 'chats' ? '<span data-live="nav-unread">' + (tot > 0 ? '<span class="badge" id="nav-unread">' + tot + '</span>' : '') + '</span>' : '') + '<span>' + label + '</span></button>')
-      .join('') + '</div>';
+      .join('') + notificationLink() + '</div>';
 }
 
 async function deleteChat(peer) {
@@ -5798,7 +5799,7 @@ function renderInner(background = false) {
             '<div class="small muted">🔑 Group key rotated for <b>' + esc(ctrl.n || shortAddr(ctrl.g)) + '</b> (epoch #' + ctrl.e + ')</div>';
         }
         return tippableBubble(m, '<div class="bubble ' + (m.out ? 'out' : '') + (m.unavailable ? ' unavailable' : '') + '"' +
-          (ctrl ? '' : ' data-message="' + esc(m.txHash) + '"') + '>' + quoteHtml(m) + content + tipMarker(m) +
+          (ctrl ? '' : ' data-message="' + esc(m.txHash) + '"') + '>' + quoteHtml(m) + content + (!ctrl && !keyRequestTextMatches(m.text) ? translationHtml(m, m.text) : '') + tipMarker(m) +
           '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>' + (m.mode === 'saved' ? 'saved' : '#' + m.n + ' · ' + esc(m.dhShort)) + '</span><span class="ok">sealed ✓</span></div></div>');
       }) || '<div class="day">Send the first message to start an encrypted conversation.</div>') +
       '</div>' +
@@ -5840,7 +5841,7 @@ function renderInner(background = false) {
         (!m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc(peerName(m.from)) + roleHtml(grp, m.from) + (isGroupBanned(grp, m.from) ? ' · banned' : '') + '</span><span style="display:flex;gap:6px"><button type="button" class="hide-u" data-hide-user="' + esc(m.from) + '">Hide user</button>' +
           ((canModerate(grp, m.from) || canManageRole(grp, m.from)) ? '<button type="button" class="hide-u" data-group-menu="' + esc(m.from) + '" aria-label="Message menu">Menu</button>' : '') + '</span></div>' : '') +
         (m.out ? '<div class="sender"><span class="person-label">' + avatarHtml(m.from, 'avatar-sm') + esc('You') + roleHtml(grp, m.from) + '</span></div>' : '') +
-        quoteHtml(m) + (parsePollMessage(m) ? pollCard(grp, m, groupPolls) : mentionMessageHtml(grp, m)) + tipMarker(m) +
+        quoteHtml(m) + (parsePollMessage(m) ? pollCard(grp, m, groupPolls) : mentionMessageHtml(grp, m) + (!parseGroupControl(m.text) && !keyRequestTextMatches(m.text) ? translationHtml(m, m.text) : '')) + tipMarker(m) +
         '<div class="meta"><span>' + fmtTime(m.date) + '</span><span>e' + (m.epoch || 1) + ' #' + (m.n || 0) + '</span><span class="ok">sealed ✓</span></div></div>')
       ) || '<div class="day">' + (bannedMsgs.length ? 'No visible messages in this group.' : 'No messages in this group yet.') + '</div>')) +
       '</div>' +
