@@ -39,7 +39,7 @@ import {
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
-import { notificationLink, translationHtml } from './chat-tools.js';
+import { notificationLink, translationHtml, translationLanguageSettings } from './chat-tools.js';
 import {
   setAvatarAlias, setAvatarMainLookup, refreshAvatars, avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
   ownedToken, nftImage, decodeTokenUri
@@ -5712,7 +5712,7 @@ function renderInner(background = false) {
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
       '<p class="small muted" style="margin:8px 0 10px">Leave empty to remove your public nickname. Saving publishes a new registration.</p>' +
       '<button class="btn secondary" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Save public nickname') + '</button>' +
-      '</form>' + banner + renderAvatarSettings() +
+      '</form>' + banner + translationLanguageSettings() + renderAvatarSettings() +
       '<div class="card history-card" style="margin-top:12px">' +
       '<h3>Security &amp; History Mode</h3>' +
       '<label class="toggle"><span>Enhanced security (forward secrecy)</span><input type="checkbox" id="enhanced-security" role="switch" ' + (S.enhancedSecurity ? 'checked' : '') + '></label>' +

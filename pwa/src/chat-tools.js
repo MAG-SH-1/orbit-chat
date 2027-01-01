@@ -1,17 +1,49 @@
-import { IS_MAINNET } from './network.js';
+import { IS_MAINNET, storageKey } from './network.js';
 import { RUNTIME_HASH, MODEL_HASHES } from './translation/pins.js';
 
 const SITE = IS_MAINNET ? 'https://orbitchat.cloud/' : 'https://orbitchat.cloud/testnet/';
 const ASSETS = SITE + 'translate/';
-const SUPPORTED = ['en', 'ru', 'uk', 'es', 'de', 'fr', 'ja', 'zh'];
+const LANGUAGES = {
+  en: 'English', ru: 'Русский', uk: 'Українська', es: 'Español',
+  de: 'Deutsch', fr: 'Français', ja: '日本語', zh: '中文'
+};
+const SUPPORTED = Object.keys(LANGUAGES);
+const LANGUAGE_KEY = storageKey('orbit_translation_language');
+
+function savedLanguage() {
+  try {
+    const value = localStorage.getItem(LANGUAGE_KEY);
+    return SUPPORTED.includes(value) ? value : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
 
 function language() {
+  const saved = savedLanguage();
+  return saved === 'auto' ? autoLanguage() : saved;
+}
+
+function autoLanguage() {
   const page = String(document.documentElement.lang || '').toLowerCase().split('-')[0];
   if (page && page !== 'en' && SUPPORTED.includes(page)) return page;
   const browser = String(navigator.language || page || 'en').toLowerCase().split('-')[0];
   return SUPPORTED.includes(browser) ? browser : 'en';
 }
-const tr = (en, ru) => language() === 'ru' ? ru : en;
+const tr = (en, ru) => autoLanguage() === 'ru' ? ru : en;
+
+export function translationLanguageSettings() {
+  const current = savedLanguage();
+  const options = [['auto', tr('Auto (browser)', 'Авто (как в браузере)')], ...Object.entries(LANGUAGES)];
+  return '<div class="card" id="translation-language-settings" style="margin-top:12px">' +
+    '<label class="label-field" for="translation-language" style="margin-top:0">Язык перевода / Translation language</label>' +
+    '<select class="input" id="translation-language">' +
+    options.map(([code, name]) => '<option value="' + code + '"' + (code === current ? ' selected' : '') + '>' + esc(name) + '</option>').join('') +
+    '</select>' +
+    '<p class="small muted" id="translation-language-note" role="status" style="margin:8px 0 0">' +
+    tr('Messages are translated into this language. Saved only on this device.', 'На этот язык переводятся сообщения. Настройка хранится только на этом устройстве.') +
+    '</p></div>';
+}
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function sandboxed() {
@@ -148,6 +180,38 @@ async function start(h) {
   }
   if (states.get(h) === st) update(h);
 }
+
+function resetTranslations() {
+  const previous = [...states.keys()];
+  states.clear();
+  for (const h of previous) update(h);
+}
+
+document.addEventListener('change', e => {
+  if (!(e.target instanceof HTMLSelectElement) || e.target.id !== 'translation-language') return;
+  const value = e.target.value;
+  if (value !== 'auto' && !SUPPORTED.includes(value)) return;
+  const before = language();
+  try {
+    if (value === 'auto') localStorage.removeItem(LANGUAGE_KEY);
+    else localStorage.setItem(LANGUAGE_KEY, value);
+  } catch {
+    e.target.value = savedLanguage();
+    const note = document.getElementById('translation-language-note');
+    if (note) note.textContent = tr('Could not save this setting in this browser.', 'Не удалось сохранить настройку в этом браузере.');
+    return;
+  }
+  const settings = document.getElementById('translation-language-settings');
+  if (settings) settings.outerHTML = translationLanguageSettings();
+  if (before !== language()) resetTranslations();
+});
+
+window.addEventListener('storage', e => {
+  if (e.key !== LANGUAGE_KEY && e.key !== null) return;
+  resetTranslations();
+  const select = document.getElementById('translation-language');
+  if (select) select.value = savedLanguage();
+});
 
 document.addEventListener('click', e => {
   if (!(e.target instanceof Element)) return;
