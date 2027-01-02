@@ -43,28 +43,57 @@ function storageDel(key) {
   try { localStorage.removeItem(key); } catch {}
 }
 
+const LOGIN_TTL_MS = 10 * 60 * 1000;
+let loginStarting = false;
+let loginResetTimer = null;
+
+function setLoginButtons(disabled) {
+  try {
+    for (const btn of document.querySelectorAll('#btn-xaman-signin, #btn-xaman-reconnect')) btn.disabled = disabled;
+  } catch {}
+}
+function resetLogin() {
+  loginStarting = false;
+  if (loginResetTimer) clearTimeout(loginResetTimer);
+  loginResetTimer = null;
+  setLoginButtons(false);
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pageshow', e => { if (e.persisted) resetLogin(); });
+}
+
 export async function startXamanSignIn() {
+  if (loginStarting) return;
   if (!xamanConfigured()) throw new Error('Sign in with Xaman is coming soon.');
-  const verifier = randomString(48);
-  const state = randomString(16);
-  const challenge = await challengeOf(verifier);
-  if (location.hostname !== 'orbitchat.cloud') {
-    location.assign('https://orbitchat.cloud/');
-    return;
+  loginStarting = true;
+  setLoginButtons(true);
+  try {
+    const verifier = randomString(48);
+    const state = randomString(16);
+    const challenge = await challengeOf(verifier);
+    if (location.hostname !== 'orbitchat.cloud') {
+      location.assign('https://orbitchat.cloud/');
+    } else {
+      const redirect = redirectUri();
+      storageSet(PKCE_KEY, JSON.stringify({ verifier, state, redirect, createdAt: Date.now() }));
+      const q = new URLSearchParams({
+        client_id: XAMAN_API_KEY.trim(),
+        redirect_uri: redirect,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state,
+        force_network: XAMAN_NETWORK,
+        scope: 'openid',
+      });
+      location.assign('https://oauth2.xumm.app/auth?' + q.toString());
+    }
+    // Allow another attempt if the browser cancels the navigation.
+    loginResetTimer = setTimeout(resetLogin, 15000);
+  } catch (e) {
+    resetLogin();
+    throw e;
   }
-  const redirect = redirectUri();
-  storageSet(PKCE_KEY, JSON.stringify({ verifier, state, redirect }));
-  const q = new URLSearchParams({
-    client_id: XAMAN_API_KEY.trim(),
-    redirect_uri: redirect,
-    response_type: 'code',
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    state,
-    force_network: XAMAN_NETWORK,
-    scope: 'openid',
-  });
-  location.assign('https://oauth2.xumm.app/auth?' + q.toString());
 }
 
 export function savedJwt() {
@@ -84,21 +113,46 @@ export function clearJwt() {
 
 export async function finishXamanSignIn() {
   const params = new URLSearchParams(location.search);
-  const code = params.get('code');
-  const oauthError = params.get('error');
+  const names = ['code', 'authorization_code', 'state', 'error', 'error_description'];
+  let fragment = null;
+  if (location.hash.length > 1) {
+    const f = new URLSearchParams(location.hash.slice(1));
+    if (f.has('code') || f.has('authorization_code')) fragment = f;
+  }
+  const callback = params.has('code') || params.has('authorization_code') || params.has('state') || params.has('error') || !!fragment;
+  if (!callback) return null;
+
+  const source = (params.has('code') || params.has('authorization_code') || params.has('error') || !fragment) ? params : fragment;
+  const code = source.get('code') || source.get('authorization_code');
+  const oauthError = source.get('error');
+  const state = source.get('state');
+
+  // Remove authorization data before any network request or error path.
+  const clean = new URLSearchParams(location.search);
+  for (const n of names) clean.delete(n);
+  let hash = location.hash;
+  if (fragment) {
+    for (const n of names) fragment.delete(n);
+    const left = fragment.toString();
+    hash = left ? '#' + left : '';
+  }
+  try { history.replaceState(null, '', location.pathname + (clean.toString() ? '?' + clean.toString() : '') + hash); } catch {}
+
   if (!code && !oauthError) return null;
   let saved;
   try { saved = JSON.parse(storageGet(PKCE_KEY) || 'null'); } catch { saved = null; }
-  const state = params.get('state');
   if (oauthError) {
-    if (saved) {
+    if (saved && (!state || saved.state === state)) {
       storageDel(PKCE_KEY);
-      history.replaceState(null, '', location.pathname + location.hash);
       throw new Error('Xaman sign-in was cancelled or rejected.');
     }
     return null;
   }
   if (!saved?.verifier || !state || saved.state !== state) throw new Error('Xaman sign-in could not be verified.');
+  storageDel(PKCE_KEY);
+  const age = Date.now() - saved.createdAt;
+  if (!Number.isFinite(saved.createdAt) || age < -60000 || age > LOGIN_TTL_MS)
+    throw new Error('Xaman sign-in expired after 10 minutes. Sign in with Xaman again.');
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
     client_id: XAMAN_API_KEY.trim(),
@@ -125,8 +179,6 @@ export async function finishXamanSignIn() {
   if (!info.ok || !account) throw new Error('Xaman did not return a Xahau address.');
   const rec = { jwt: tj.access_token, account, exp: Date.now() + 23 * 3600 * 1000, network: uj.networkType || '' };
   storageSet(JWT_KEY, JSON.stringify(rec));
-  storageDel(PKCE_KEY);
-  history.replaceState(null, '', location.pathname + location.hash);
   return rec;
 }
 

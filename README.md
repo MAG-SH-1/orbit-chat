@@ -99,6 +99,8 @@ Optional translation
 
 Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman**. This uses the OAuth 2.0 authorization-code flow with PKCE (S256) and returns the user to orbitchat.cloud. The browser contains only the public XAMAN_API_KEY from pwa/src/xamanauth.js; the Xaman API secret is never included. This is the only sign-in method on mainnet; creating or importing a wallet key remains available only on testnet. On other hosts, selecting Sign in with Xaman opens orbitchat.cloud.
 
+A pending Xaman sign-in expires after 10 minutes. Repeated clicks on the sign-in button are ignored while the browser is opening Xaman. When Xaman returns to Orbit Chat, the authorization code, state and error parameters are removed from the URL before the response is processed, including when verification fails.
+
 1. The main Xahau address returned by Xaman identifies the user. Orbit Chat never receives the main wallet's key.
 2. On first use, the user chooses a password of at least eight characters. The browser creates a separate chat wallet and encrypts its key with scrypt and AES-256-GCM. The pending encrypted wallet is saved locally before Orbit Chat shows the **Confirm link in Xaman** link and QR code.
 3. The user signs one AccountSet transaction from the main address. Its OCB memo contains the chat-wallet address and the encrypted key. Once the matching binding is validated on the ledger, Orbit Chat continues automatically.
@@ -109,9 +111,15 @@ Clients accept messages claiming a linked identity only when the main address ha
 
 Xaman signing requests, including binding, revocation, top-up and payments from the main wallet, must be signed by the linked main wallet. They use force_network XAHAU and NetworkID 21337 on mainnet, or XAHAUTESTNET and NetworkID 21338 on testnet. To use testnets in Xaman, enable **Settings → Advanced → Developer mode**, then switch to **Xahau Testnet** with the network switcher at the top right of the home screen.
 
-**Top up chat wallet** requests a fixed 1.5 XAH payment from the linked main wallet to activate a new chat wallet. All in-app top-ups come from that linked main address. After activation, the user can choose 1, 5 or 10 XAH or enter a custom amount greater than 0 and up to 10,000 XAH, with at most six decimal places. Tips and incoming payments for a linked user go to the recipient's main address. **Withdraw to main wallet** sends the chat wallet's balance above its reserve only to the linked main address. The button shows progress while sending. After validation, the app shows the amount sent, the updated balance, a link to the transaction, and a Wallet history entry, or an error if the withdrawal fails. **Close chat wallet**, after confirmation, sends an `AccountDelete` transaction that deletes the chat wallet account and sends its remaining balance, including the reserve and minus the network fee, to the linked main address. This button is shown only when the network enables DeletableAccounts; otherwise the app says it is not available on this network yet. **Revoke chat wallet binding** asks the main wallet to sign a revocation.
+**Top up chat wallet** requests a fixed 1.5 XAH payment from the linked main wallet to activate a new chat wallet. All in-app top-ups come from that linked main address. After activation, the user can choose 1, 5 or 10 XAH or enter a custom amount greater than 0 and up to 10,000 XAH, with at most six decimal places. Tips and incoming payments for a linked user go to the recipient's main address. **Withdraw to main wallet** sends the chat wallet's balance above its reserve only to the linked main address. The button shows progress while sending. After validation, the app shows the amount sent, the updated balance, a link to the transaction, and a Wallet history entry, or an error if the withdrawal fails. **Close chat wallet**, after confirmation, sends an `AccountDelete` transaction that deletes the chat wallet account and sends its remaining balance, including the reserve and minus the network fee, to the linked main address. This button is shown only when the network enables DeletableAccounts; otherwise the app says it is not available on this network yet. After the deletion is validated, Orbit Chat removes that chat wallet's IndexedDB data and local storage from the current browser and sends a request signed by the chat wallet to delete its notification subscriptions. **Revoke chat wallet binding** asks the main wallet to sign a revocation.
 
 The current device keeps the active chat wallet in browser storage so the user can continue chatting. The **Log out** button removes the active wallet from that browser. The encrypted binding remains public on the ledger, so use a strong password: anyone can try passwords against the encrypted data offline.
+
+## Loading the app
+
+Published mainnet version: c122b4056c21509c. Publishing transaction: CB83B654194A10FAF2198837763DE7629F476BB4A6FB9F70E3D771BDBB6066D1.
+
+The [website loader](https://github.com/MAG-SH-1/orbit-chat-site) fetches the manifest and chunks in parallel from two independent Xahau HTTPS nodes: xahau.network and xahau.org on mainnet, or xahau-test.net and rpc.xahau-test.net on testnet. It opens the app only if their data agrees and the SHA-256 hash matches. If the nodes disagree, the app is not opened. If only one node responds, the loader opens the verified app and shows a warning. The Android app requires agreement between two nodes.
 
 ## Cryptography
 
@@ -354,11 +362,11 @@ Installing a hook costs substantially more than sending a message; the two hook 
 
 Push notifications are an optional, separate add-on. The 🔔 **Notifications** button opens [orbitchat.cloud/notify/](https://orbitchat.cloud/notify/), or [orbitchat.cloud/testnet/notify/](https://orbitchat.cloud/testnet/notify/) for testnet. The notifier's service code is kept in a separate private repository.
 
-- The notification page reads the chat address and the list of joined groups (group addresses, names and whether each group is public) from browser metadata. It does not read wallet keys or messages.
+- The notification page reads the chat address and the list of joined groups (group addresses, names and whether each group is public) from browser metadata. New subscriptions and added accounts must be signed by the chat wallet. The notification page uses the chat wallet key stored in the same browser origin only to sign notification requests locally; it does not send the key to the notification service and does not read messages. For background updates, the service worker uses a separate non-extractable key that the chat wallet authorizes only for notification requests. Existing subscriptions continue to work without any action by the user. Syncing, restoring, unsubscribing and test notifications also require the subscription's authentication secret.
 - Cloudflare stores the browser's push subscription (endpoint and Web Push encryption keys), the chat address, notification settings including group addresses and names, the network, a random device identifier and timestamps.
 - A Cloudflare Worker cron runs every 2 minutes. It reads public Xahau transactions and sends a Web Push alert. The alert says who sent the message and, for a group, the group's name. It never contains the message text. The service cannot decrypt messages.
 - Defaults: direct messages **on**, private groups **on**, public groups **off**. Each can be changed on the notification page.
-- **Turn off notifications** unsubscribes the browser and deletes its subscription from the service. The scanner also deletes subscriptions that the push service reports as expired.
+- **Turn off notifications** unsubscribes the browser and deletes its subscription from the service. The scanner also deletes subscriptions that the push service reports as expired, and subscriptions that have not been synced for 90 days.
 - When the browser asks for permission, choose **Always allow**. A temporary permission stops notifications when it ends.
 - On iPhone and iPad, notifications work only after adding the notification page to the Home Screen (**Share → Add to Home Screen**) and opening it from there.
 
@@ -399,7 +407,7 @@ node pwa/publish-mainnet.mjs                # dry run; submits no transactions
 node pwa/publish-mainnet.mjs --execute      # funds missing accounts if needed, then publishes
 ```
 
-The mainnet publisher writes changed chunks, then the manifest, then the app loader. If missing, it also sets up the hook and the official public group. Add and fund extra chunk accounts when a build no longer fits in the existing ones.
+The mainnet publisher writes changed chunks, then the manifest, then the app loader. If missing, it also sets up the hook and the official public group. Add and fund extra chunk accounts when a build no longer fits in the existing ones. Run node pwa/expand-mainnet.mjs 12 to preview creating and funding 12 accounts, then add --execute to carry it out. The script saves new keys before funding and limits each expansion to 15 XAH, leaving at least 20 XAH on rorbit.
 
 `pwa/build-translation.mjs` and `pwa/build-translation-mainnet.mjs` build the translation runtime and the pinned hashes from the website's translation files. The website itself is deployed separately from [orbit-chat-site](https://github.com/MAG-SH-1/orbit-chat-site).
 
@@ -443,3 +451,5 @@ python3 live-delete-direct.py
 ## License
 
 [ISC License](LICENSE), copyright (c) 2026 MAG-SH-1.
+
+Third-party components are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

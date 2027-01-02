@@ -26,6 +26,7 @@ import {
   establishPairKem, recoverPairKem, derivePairKey, pairEncrypt, pairDecrypt
 } from './crypto.js';
 import { openStore, deleteStore } from './store.js';
+import { removeClosedWalletNotifications, wipeClosedWallet } from './close-wallet.js';
 import { parsePollMessage, isPollControl, computePolls, pollEligible, currentPollState, validChoices, parsePinMessage, computePins } from './polls.js';
 import {
   sealArchive, openArchive, sealPairKem, openPairKem,
@@ -48,6 +49,7 @@ import {
   ownedToken, nftImage, decodeTokenUri
 } from './avatars.js';
 
+let closingChatWallet = false;
 const SEED_KEY = storageKey('orbit_chat_seed_v1');
 const XAMAN_SESSION_KEY = storageKey('orbit_chat_xaman_session_v1');
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -6071,13 +6073,45 @@ function wireEvents() {
     }
   });
   on('btn-close-chat', 'click', async () => {
+    if (closingChatWallet) return;
+    closingChatWallet = true;
     try {
-      if (!S.xamanMain) throw new Error('No linked main address.');
+      const w = S.wallet;
+      const main = S.xamanMain;
+      if (!w) return;
+      if (!main) throw new Error('No linked main address.');
       if (!(await deletableAccountsEnabled())) { S.deletableAccounts = false; setStatus('not available on this network yet', true); return; }
-      if (!confirm('Close the chat wallet? The remaining balance goes to your main address. This costs a small network fee.')) return;
-      await closeChatWallet(S.wallet, S.xamanMain);
-      setStatus('Chat wallet closed.');
+      if (!confirm('Close the chat wallet? The remaining balance goes to your main address. This costs a small network fee. Local chat data and notifications for this wallet will be deleted.')) return;
+      await closeChatWallet(w, main);
+      const store = S.wallet === w || S.wallet?.address === w.address ? S.store : null;
+      try { store?.db?.close(); } catch {}
+      if (S.wallet?.address === w.address) {
+        if (S.pollTimer) clearInterval(S.pollTimer);
+        stopLiveUpdates();
+        stopBindingWatch();
+        for (const key of [...drafts.keys()]) {
+          if (key.startsWith(w.address + ':')) drafts.delete(key);
+        }
+        for (const el of document.querySelectorAll('#app input[data-draft-key]')) delete el.dataset.draftKey;
+        S.wallet = null; S.id = null; S.store = null; S.modal = null; S.screen = 'login';
+        S.xamanMain = null; S.xamanPendingWallet = null; S.xamanPendingMain = null;
+        S.xamanTopup = null; S.xamanTopupChoice = null; S.historyCache = null;
+        S.pinnedChats = []; S.sessions = {}; S.messages = []; S.groups = {};
+        S.registrationFailed = false; S.registering = false;
+        S.keyRegistered = false; S.registrationChecked = null; S.directoryFor = null;
+        S.search = ''; S.activated = false; S.statusMsg = ''; S.errorMsg = '';
+      }
+      const notifications = removeClosedWalletNotifications(w);
+      const wiped = await wipeClosedWallet(w, main);
+      render();
+      const notified = await notifications;
+      const problems = [];
+      if (!wiped) problems.push('Some local data could not be deleted from this browser.');
+      if (!notified) problems.push('Notifications could not be deleted. Open Notifications and turn them off.');
+      if (problems.length) setStatus('Chat wallet closed. ' + problems.join(' '), true);
+      else setStatus('Chat wallet closed. Local data and notifications were deleted.');
     } catch (e) { setStatus(e.message || String(e), true); }
+    finally { closingChatWallet = false; }
   });
   on('btn-revoke-binding', 'click', async () => {
     try {
@@ -6485,7 +6519,8 @@ async function beginXamanMain(main) {
 
 const savedXaman = lsGet(XAMAN_SESSION_KEY);
 const savedSeed = lsGet(SEED_KEY);
-const oauthReturn = new URLSearchParams(location.search).has('code') || new URLSearchParams(location.search).has('error');
+const oauthReturn = ['code', 'authorization_code', 'error'].some(k => new URLSearchParams(location.search).has(k)) ||
+  ['code', 'authorization_code'].some(k => new URLSearchParams(location.hash.slice(1)).has(k));
 const pendingOnBoot = !savedXaman && !savedSeed && !oauthReturn && readPendingBinding() && savedJwt()?.account === readPendingBinding()?.main;
 let bootRestored;
 if (savedXaman) {

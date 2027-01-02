@@ -1,0 +1,100 @@
+Orbit Chat — third-party notices
+
+Orbit Chat includes or loads the following third-party software and data.
+Each component remains subject to its own license.
+
+| Component | License | Source |
+|---|---|---|
+| @noble/ciphers 2.5.0, @noble/curves 2.5.2, @noble/hashes 2.5.1, @noble/post-quantum 0.8.2 | MIT | https://github.com/paulmillr |
+| Bergamot translator (browsermt) and translator.js wrapper | MPL-2.0 | https://github.com/browsermt/bergamot-translator and https://github.com/mozilla/translate |
+| Firefox translation models and vocabularies (14 language pairs) | MPL-2.0 | https://github.com/mozilla/firefox-translations |
+| Marian NMT, included in Bergamot | MIT | https://marian-nmt.github.io/ |
+| intgemm, spdlog, yaml-cpp, used by Bergamot | MIT | See Bergamot upstream dependencies |
+| SentencePiece, used by Bergamot | Apache-2.0 | https://github.com/google/sentencepiece |
+| Eigen (named in the Bergamot WebAssembly build) | MPL-2.0 and other permissive licenses | https://eigen.tuxfamily.org/ |
+| ruy (named in the Bergamot WebAssembly build) | Apache-2.0 | https://github.com/google/ruy |
+| Emscripten runtime | MIT OR University of Illinois/NCSA | https://github.com/emscripten-core/emscripten |
+| Xahau hook API headers | ISC | https://github.com/Xahau/xahaud |
+| Android: AndroidX, Kotlin, kotlinx.coroutines, OkHttp and their dependencies | Apache-2.0 | See the Android dependency list in https://github.com/MAG-SH-1/orbit-chat-android |
+
+Mozilla Public License 2.0
+The Bergamot translator and Firefox translation models are distributed under
+the Mozilla Public License, version 2.0:
+https://www.mozilla.org/en-US/MPL/2.0/
+The full license text is available at https://orbitchat.cloud/translate/LICENSE
+and https://orbitchat.cloud/translate/models/LICENSE.
+Source code for the MPL-covered components is available from the upstream
+projects listed above. Changes to MPL-covered files remain under MPL-2.0.
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+--- @noble/ciphers ---
+The MIT License (MIT)
+
+Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--- @noble/curves ---
+The MIT License (MIT)
+
+Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--- @noble/post-quantum ---
+The MIT License (MIT)
+
+Copyright (c) 2024 Paul Miller (https://paulmillr.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+

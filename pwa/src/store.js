@@ -42,7 +42,11 @@ export function openStore(walletAddr) {
         if (!db.objectStoreNames.contains('peers')) db.createObjectStore('peers', { keyPath: 'addr' });
         if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
       };
-      req.onsuccess = () => resolve(new IDBStore(req.result));
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => db.close();
+        resolve(new IDBStore(db));
+      };
       req.onerror = () => resolve(new MemStore());
     } catch {
       resolve(new MemStore());
