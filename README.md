@@ -11,8 +11,8 @@ The app is live on **Xahau mainnet**: [open Orbit Chat](https://orbitchat.cloud/
 
 | Network | App account | Manifest account | Official public group | Chunks |
 | --- | --- | --- | --- | --- |
-| Mainnet | [roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf](https://xahauwin.com/account/roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf) | [rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2](https://xahauwin.com/account/rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2) | rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus | 39 |
-| Testnet | [rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo) | [rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH](https://testnet.xahauwin.com/account/rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH) | r4djMiKF9v5at26HcMhsPfawheRTEmdYcz | 39 |
+| Mainnet | [roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf](https://xahauwin.com/account/roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf) | [rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2](https://xahauwin.com/account/rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2) | rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus | 40 |
+| Testnet | [rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo) | [rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH](https://testnet.xahauwin.com/account/rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH) | r4djMiKF9v5at26HcMhsPfawheRTEmdYcz | 40 |
 
 The two networks are separate deployments. Mainnet transactions use real XAH.
 
@@ -29,6 +29,7 @@ See also the [documentation page](https://orbitchat.cloud/docs/). The website lo
 - **Profiles.** Optional public nicknames displayed as **nick·xx**, where xx is the last two characters of the address, plus NFT, Gravatar or generated avatars.
 - **Encryption choice.** **Saved history** is the default for direct messages, so history can be recovered on another device with the chat wallet. **Enhanced security**, using the Double Ratchet, is opt-in.
 - **XAH payments and tips**, with payment notices shown in the conversation.
+- **Themes.** Choose **Космос / Cosmos** (default), **Светлая / Light**, or **Тёмная / Dark** in **Wallet → Wallet & Settings → Theme**. The choice is saved only on this device.
 - **Optional add-ons:** [push notifications](#push-notifications) and [on-device translation](#on-device-translation).
 
 | Chat list | Hidden chats |

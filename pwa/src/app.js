@@ -39,6 +39,9 @@ import {
   syncGroup, loadCatalog, makeInviteLink, parseInviteLink, parseGroupControl
 } from './groups.js';
 import { qrSvg } from './qr.js';
+import { themeSettings } from './theme.js';
+
+const docsLink = '<a class="help-link" href="https://orbitchat.cloud/docs/" target="_blank" rel="noopener noreferrer">Docs</a>';
 import { notificationLink, translationHtml, translationLanguageSettings } from './chat-tools.js';
 import {
   setAvatarAlias, setAvatarMainLookup, refreshAvatars, avatarHtml, groupAvatarHtml, gravatarHash, avatarParameters, registrationPublished, listOwnedTokens,
@@ -373,7 +376,7 @@ async function checkAppVersion() {
       banner.id = 'app-update-banner';
       banner.type = 'button';
       banner.textContent = 'New version, tap to update';
-      banner.style.cssText = 'position:fixed;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:10000;width:calc(100% - 24px);max-width:396px;padding:10px 12px;border:1px solid #8fb0ff;border-radius:10px;background:#3158cc;color:#fff;font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 4px 16px #0008';
+      banner.style.cssText = 'position:fixed;top:max(8px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:10000;width:calc(100% - 24px);max-width:396px;padding:10px 12px;border:1px solid var(--border-8fb0ff);border-radius:10px;background:var(--update);color:var(--qr-bg);font-size:14px;font-weight:600;cursor:pointer;box-shadow:0 4px 16px var(--shadow-0008)';
       banner.onclick = () => location.reload();
       document.body.appendChild(banner);
     }
@@ -1040,7 +1043,7 @@ function walletHistoryHtml() {
     const text = isOwnTopup(p) ? '⬆ Top-up ' + xah(p.drops) + ' XAH from your main wallet' :
       '⬇ Withdrawal ' + xah(p.drops) + ' XAH to your main wallet';
     const date = new Date(((p.date || 0) + RIPPLE_EPOCH) * 1000);
-    return '<div class="wallet-history-line" data-wallet-transfer="' + esc(p.txHash) + '" style="padding:8px 0;border-top:1px solid #26365e">' +
+    return '<div class="wallet-history-line" data-wallet-transfer="' + esc(p.txHash) + '" style="padding:8px 0;border-top:1px solid var(--border-26365e)">' +
       '<div>' + esc(text) + '</div><div class="small muted"><time title="' + esc(date.toLocaleString()) + '">' +
       esc(date.toLocaleString()) + '</time> · <a href="' + esc(explorerUrl('tx', p.txHash)) +
       '" target="_blank" rel="noopener noreferrer">View transaction</a></div></div>';
@@ -1135,7 +1138,7 @@ function keyRequestCard(m) {
   } else if (keyRequestActive === m.txHash) {
     body = '<button type="button" class="btn secondary" style="margin-top:8px" disabled aria-busy="true"><span class="action-spinner" aria-hidden="true" style="margin-right:6px;vertical-align:middle"></span>Sending key…</button>';
   } else if (m.out) {
-    body = keyRequestAnswered(m, grp, req) ? '<div class="small" style="color:#70e8b2;margin-top:8px">Key sent ✓</div>' : note('Request sent');
+    body = keyRequestAnswered(m, grp, req) ? '<div class="small" style="color:var(--fg-70e8b2);margin-top:8px">Key sent ✓</div>' : note('Request sent');
   } else if (grp && (grp.closed || grp.isPublic)) {
     body = note(grp.closed ? 'This group was deleted.' : 'This group is public.');
   } else if (!grp || !groupRole(grp, me) || isGroupBanned(grp, me)) {
@@ -1143,12 +1146,12 @@ function keyRequestCard(m) {
   } else if (!grp.keys?.[grp.epoch] || grp.removedEpoch || grp.epoch < Number(req[2])) {
     body = '<button type="button" class="btn secondary" style="margin-top:8px" disabled>Send key</button>' + note('You do not have the newest key for this group.');
   } else if (keyRequestAnswered(m, grp, req)) {
-    body = '<div class="small" style="color:#70e8b2;margin-top:8px">Key sent ✓</div>';
+    body = '<div class="small" style="color:var(--fg-70e8b2);margin-top:8px">Key sent ✓</div>';
   } else {
     body = '<button type="button" class="btn secondary" style="margin-top:8px" data-answer-group-key="' + esc(m.txHash) + '"' +
       (keyRequestBusy ? ' disabled' : '') + '>Send key</button>';
   }
-  if (keyRequestErrors.has(m.txHash)) body += '<div class="small" role="alert" style="margin-top:8px;color:#ffb4b4">' + esc(keyRequestErrors.get(m.txHash)) + '</div>';
+  if (keyRequestErrors.has(m.txHash)) body += '<div class="small" role="alert" style="margin-top:8px;color:var(--fg-ffb4b4)">' + esc(keyRequestErrors.get(m.txHash)) + '</div>';
   return '<div class="inv-card" data-key-request="' + esc(m.txHash) + '"><div class="small muted" style="margin-bottom:6px">🔑 Group key request</div>' +
     '<div class="line" style="gap:8px;align-items:center">' + groupAvatarHtml(req[1], grp?.av || null) +
     '<div style="min-width:0"><div style="font-weight:600;overflow-wrap:anywhere">' + esc(grp?.name || 'Private group') + '</div>' +
@@ -4385,7 +4388,7 @@ function renderModal() {
         : xaman
         ? '<p class="small" style="margin:10px 0">You can sign in again with Xaman + your chat password.</p>'
         : '<p class="small warn-text" style="margin:10px 0">Save your key first, or you lose access.</p>' +
-          (S.logoutShowKey && S.wallet?.seed ? '<div class="card"><div class="muted small">Secret Key (sEd…)</div><div class="mono" style="margin-top:4px;word-break:break-all;color:#ffd166">' + esc(S.wallet.seed) + '</div></div>' : '<button type="button" class="btn secondary" id="btn-logout-show-key" style="margin-top:4px">Show key</button>')) +
+          (S.logoutShowKey && S.wallet?.seed ? '<div class="card"><div class="muted small">Secret Key (sEd…)</div><div class="mono" style="margin-top:4px;word-break:break-all;color:var(--fg-ffd166)">' + esc(S.wallet.seed) + '</div></div>' : '<button type="button" class="btn secondary" id="btn-logout-show-key" style="margin-top:4px">Show key</button>')) +
       '<div style="display:flex;gap:8px;margin-top:12px"><button type="button" class="btn secondary" data-close-modal="1">Cancel</button>' +
       '<button type="button" class="btn key" id="btn-confirm-logout">Log out</button></div></div></div>';
   }
@@ -4394,10 +4397,10 @@ function renderModal() {
       '<h3>Your Wallet Key</h3>' +
       '<p class="small muted" style="margin:8px 0 12px">Your key never leaves this device. Save it now — if you lose it, your wallet and messages cannot be recovered.</p>' +
       '<div class="card"><div class="muted small">Address</div><div class="mono" style="margin:4px 0 10px;word-break:break-all">' + esc(S.wallet?.address || 'Not created yet') + '</div>' +
-      '<div class="muted small">Secret Key (sEd…)</div><div class="mono" id="seed-val" style="margin-top:4px;word-break:break-all;color:#ffd166">' + esc(S.wallet?.seed || 'Create a wallet first') + '</div></div>' +
+      '<div class="muted small">Secret Key (sEd…)</div><div class="mono" id="seed-val" style="margin-top:4px;word-break:break-all;color:var(--fg-ffd166)">' + esc(S.wallet?.seed || 'Create a wallet first') + '</div></div>' +
       (S.wallet ? '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn secondary" id="btn-copy-seed">' + ic('copy') + 'Copy key</button><button class="btn key" id="btn-dl-seed">' + ic('key') + 'Download .txt</button></div>' : '') +
       '<div style="display:flex;gap:8px;margin-top:10px"><button class="btn secondary" data-close-modal="1">Close</button>' +
-      (S.wallet ? '<button class="btn secondary" id="btn-logout" style="color:#ff8a8a;border-color:#5b2323">Switch wallet</button>' : '') + '</div>' +
+      (S.wallet ? '<button class="btn secondary" id="btn-logout" style="color:var(--fg-ff8a8a);border-color:var(--border-5b2323)">Switch wallet</button>' : '') + '</div>' +
       '</div></div>';
   }
   if (S.modal === 'backup-export' || S.modal === 'backup-import') {
@@ -5632,7 +5635,7 @@ function renderInner(background = false) {
       '<button class="btn secondary" id="btn-import" style="margin-top:8px;min-height:42px;padding:9px">Enter my key</button>' +
       '<div class="spacer"></div>' +
       '<div class="save"><div class="txt">After creating your wallet,<br>save a backup of your key.</div><button class="btn key" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button></div>') +
-      '<button class="help-link" id="btn-help">How it works</button>' +
+      '<footer class="docs-footer"><button class="help-link" id="btn-help">How it works</button>' + docsLink + '</footer>' +
       '</div>';
   } else if (S.screen === 'activate') {
     const addr = S.wallet.address;
@@ -5682,7 +5685,7 @@ function renderInner(background = false) {
       '<div class="top"><div class="top-title"><div class="brand" style="text-align:left;margin:0">Orbit Chat</div><div class="sub" style="text-align:left">' + NETWORK_NAME + ' · ' + (S.keyRegistered ? 'Encrypted ✓' : 'Registering keys…') + '</div></div>' +
       '<div class="top-btns"><button class="btn newchat-btn" id="btn-new-chat">+ Chat</button><button class="btn secondary newchat-btn" id="btn-new-group">+ Group</button></div></div>' +
       '<div class="me"><div data-live="me"><div class="mono">' + esc(publicName(S.wallet.address, shortAddr(S.wallet.address))) + '</div><div class="muted" style="font-size:10.5px;margin-top:3px">Balance ' + fmtXah(S.balanceDrops) + ' XAH</div></div>' +
-      (S.xamanMain ? '<span class="small" style="color:#86efac">🔐 Protected by password + Xaman</span>' : IS_MAINNET ? '' : ('<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button>')) + '</div>' +
+      (S.xamanMain ? '<span class="small" style="color:var(--fg-86efac)">🔐 Protected by password + Xaman</span>' : IS_MAINNET ? '' : ('<button class="keybtn" id="btn-key-modal">' + ic('key') + 'Key (save it!)</button>')) + '</div>' +
       banner +
       '<div class="searchbox">' + ic('search') + '<input id="inp-search" placeholder="Search nickname or wallet address" autocomplete="off" value="' + esc(S.search) + '"></div>' +
       '<div id="search-results" data-live="search-results">' + peopleResults() + '</div>' +
@@ -5712,7 +5715,7 @@ function renderInner(background = false) {
       '<input class="input" id="wallet-nick" maxlength="24" autocomplete="off" value="' + esc(directory.get(S.wallet.address)?.nick || '') + '">' +
       '<p class="small muted" style="margin:8px 0 10px">Leave empty to remove your public nickname. Saving publishes a new registration.</p>' +
       '<button class="btn secondary" type="submit" ' + (S.registering ? 'disabled' : '') + '>' + (S.registering ? 'Publishing…' : S.registrationFailed ? 'Retry' : 'Save public nickname') + '</button>' +
-      '</form>' + banner + translationLanguageSettings() + renderAvatarSettings() +
+      '</form>' + banner + themeSettings() + translationLanguageSettings() + renderAvatarSettings() +
       '<div class="card history-card" style="margin-top:12px">' +
       '<h3>Security &amp; History Mode</h3>' +
       '<label class="toggle"><span>Enhanced security (forward secrecy)</span><input type="checkbox" id="enhanced-security" role="switch" ' + (S.enhancedSecurity ? 'checked' : '') + '></label>' +
@@ -5726,9 +5729,10 @@ function renderInner(background = false) {
       '<p class="small muted">After exporting, stop chatting on this device and import the latest file on the new one. Using the same chats on two devices can break decryption.</p>' +
       '</div>' +
       (S.xamanMain ? '<div>🔐 Protected by password + Xaman</div>' : IS_MAINNET ? '' : ('<button class="btn key" id="btn-key-modal" style="margin-top:14px">' + ic('key') + 'Key (save it!)</button>')) +
-      '<button type="button" class="btn secondary" id="btn-account-logout" style="margin-top:14px;color:#ff8a8a;border-color:#5b2323">Log out</button>' +
+      '<button type="button" class="btn secondary" id="btn-account-logout" style="margin-top:14px;color:var(--fg-ff8a8a);border-color:var(--border-5b2323)">Log out</button>' +
       '<div class="spacer"></div>' +
       '<p class="note">App Hook: ' + esc(APP_ACCOUNT) + '<br>Double Ratchet state is kept in IndexedDB on this device for forward secrecy.</p>' +
+      '<footer class="docs-footer">' + docsLink + '</footer>' +
       '</div>' + renderNav('wallet');
   } else if (S.screen === 'help') {
     const sections = [
@@ -5787,7 +5791,7 @@ function renderInner(background = false) {
           content = '<div class="inv-card"><div class="line" style="font-weight:600">' + invitationAvatar(ctrl) + '<span>📩 Group Invite: ' + esc(ctrl.n || 'Group') + '</span></div>' +
             (ctrl.d ? '<div class="small muted" style="margin-top:2px">' + esc(ctrl.d) + '</div>' : '') +
             '<div class="small muted" style="margin-top:4px">' + (ctrl.p ? 'Public group' : 'Private encrypted group') + ' · Epoch #' + ctrl.e + '</div>' +
-            (!m.out ? (joined ? '<div class="small" style="color:#70e8b2;margin-top:6px">Joined ✓</div>' :
+            (!m.out ? (joined ? '<div class="small" style="color:var(--fg-70e8b2);margin-top:6px">Joined ✓</div>' :
               declined ? '<div class="small muted" style="margin-top:6px">Declined</div>' :
               '<div class="btns"><button type="button" class="btn" data-accept-inv="' + esc(m.txHash) + '">Accept</button><button type="button" class="btn secondary" data-decline-inv="' + esc(m.txHash) + '">Decline</button></div>') :
               '<div class="small muted" style="margin-top:6px">Invite sent</div>') + '</div>';

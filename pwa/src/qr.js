@@ -140,5 +140,5 @@ export function qrSvg(text, sizePx = 180) {
   for (let r = 0; r < N; r++) for (let c = 0; c < N; c++)
     if (grid[r][c] === 1) d += 'M' + (c + q) + ' ' + (r + q) + 'h1v1h-1z';
   const V = N + q * 2;
-  return '<svg class="qr" viewBox="0 0 ' + V + ' ' + V + '" width="' + sizePx + '" height="' + sizePx + '" style="background:#fff;border-radius:10px;display:block;margin:8px auto"><path fill="#000" stroke="none" d="' + d + '"/></svg>';
+  return '<svg class="qr" viewBox="0 0 ' + V + ' ' + V + '" width="' + sizePx + '" height="' + sizePx + '" style="background:var(--qr-bg);border-radius:10px;display:block;margin:8px auto"><path style="fill:var(--qr-fg)" stroke="none" d="' + d + '"/></svg>';
 }
