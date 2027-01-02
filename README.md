@@ -1,10 +1,35 @@
 # Orbit Chat
 
-Orbit Chat is an end-to-end encrypted messenger for Xahau. Both the application and the encrypted messages live on the Xahau ledger; there is no separate messaging server. The browser app is a single bundled HTML page, published through xahauwin AppLoader across several chunk accounts.
+Orbit Chat is an end-to-end encrypted messenger for Xahau, available as an installable progressive web app (PWA). Both the application code and the encrypted messages live on the Xahau ledger. The browser app is a single bundled HTML page, published through xahauwin AppLoader across several chunk accounts. Messages are encrypted on the sender's device and sent as Xahau transactions. There is no messaging server.
 
-**Testnet:** [Open Orbit Chat](https://orbitchat.cloud/) · [Also available on xahauwin](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp)
+The app is live on **Xahau mainnet**: [open Orbit Chat](https://orbitchat.cloud/).
 
-This is a testnet MVP (Xahau network ID `21338`). It has not been independently security-audited and is not deployed to mainnet.
+| Network | Website | xahauwin | Network ID |
+| --- | --- | --- | --- |
+| **Mainnet** | [orbitchat.cloud](https://orbitchat.cloud/) | [Mainnet webapp](https://xahauwin.com/account/roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf#webapp) | 21337 |
+| **Testnet** | [orbitchat.cloud/testnet/](https://orbitchat.cloud/testnet/) | [Testnet webapp](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo#webapp) | 21338 |
+
+| Network | App account | Manifest account | Official public group | Chunks |
+| --- | --- | --- | --- | --- |
+| Mainnet | [roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf](https://xahauwin.com/account/roRBitK2QzXpuVsHsMgyZ5UbLp2pQAaBf) | [rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2](https://xahauwin.com/account/rDs5aqki7rtkAMdFtiFTp8MfsnHxdRq8t2) | rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus | 39 |
+| Testnet | [rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo](https://testnet.xahauwin.com/account/rfCHSAhE7pS47e7Gg4wHyAQFuhBvrHbLHo) | [rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH](https://testnet.xahauwin.com/account/rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH) | r4djMiKF9v5at26HcMhsPfawheRTEmdYcz | 39 |
+
+The two networks are separate deployments. Mainnet transactions use real XAH.
+
+See also the [documentation page](https://orbitchat.cloud/docs/). The website loader is in [MAG-SH-1/orbit-chat-site](https://github.com/MAG-SH-1/orbit-chat-site).
+
+**Status:** Orbit Chat has not been independently security-audited. It is still under active development. The plan is to hold a community vote and then black-hole the app, manifest and chunk accounts, so that no one can change the published app code. Those accounts have not been black-holed yet.
+
+## Features
+
+- **Direct messages.** End-to-end encrypted text messages, with replies.
+- **Groups.** Public and private groups, with admin, moderator and member roles. Users can join through an invitation, an invite link or QR code, an approved join request, or the public catalog.
+- **Pins.** Pin chats and groups locally. Group admins and moderators can pin messages for the whole group.
+- **Polls and @mentions** in groups.
+- **Profiles.** Optional public nicknames displayed as **nick·xx**, where xx is the last two characters of the address, plus NFT, Gravatar or generated avatars.
+- **Encryption choice.** **Saved history** is the default for direct messages, so history can be recovered on another device with the chat wallet. **Enhanced security**, using the Double Ratchet, is opt-in.
+- **XAH payments and tips**, with payment notices shown in the conversation.
+- **Optional add-ons:** [push notifications](#push-notifications) and [on-device translation](#on-device-translation).
 
 | Chat list | Hidden chats |
 | --- | --- |
@@ -13,22 +38,35 @@ This is a testnet MVP (Xahau network ID `21338`). It has not been independently 
 ## Architecture
 
 ```text
-orbitchat.cloud or xahauwin page
-  -> AppLoader on the app account (small bootstrap pointer)
+orbitchat.cloud (GitHub Pages loader) or xahauwin page
+  -> AppLoader on the app account (small bootstrap loader)
   -> manifest account lists the compressed app chunks
   -> loads compressed app chunks from chunk accounts
   -> verifies SHA-256, decompresses and runs Orbit Chat
 
-Browser wallet
-  -> REG / DEL Invoke transactions -> app account hook
-  -> encrypted message Invoke transactions -> recipient wallet
+Xaman (main wallet)
+  -> signs AccountSet binding: main address + encrypted chat-wallet key
 
-Login and polling
-  -> account_tx on the user's own wallet -> decrypt locally
+Browser chat wallet
+  -> REG / DEL Invoke transactions -> app account hook
+  -> encrypted direct message Invoke transactions -> recipient wallet
+  -> encrypted group Invoke transactions -> group account
+
+Login and live updates
+  -> account_tx and WebSocket from public Xahau RPC nodes -> decrypt locally
+
+Optional push notifications
+  -> /notify/ page -> Cloudflare subscription storage
+  -> Cloudflare Worker cron scans public ledger transactions every 2 minutes
+  -> Web Push alert without message text
+
+Optional translation
+  -> download verified Bergamot runtime and models
+  -> translate decrypted text locally in WebAssembly
 ```
 
-- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores a small bootstrap loader that points to the manifest account `rMZrMvDhxBAeK9D74jFun9QEKfYJNbhRnH` and contains the content hash. The manifest account lists the chunk accounts in order, so adding chunks does not grow the bootstrap loader. The loader reassembles the chunks and checks their hash. The current testnet deployment uses 36 chunks (`pwac1`–`pwac36`); see `pwa/manifest.json`.
-- **Wallets.** On mainnet, users sign in with Xaman. The app creates a separate Ed25519 chat wallet in the browser, protected by a password and an encrypted copy on the ledger. Only the testnet also offers creating or importing a standalone Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
+- **Publishing.** The built HTML is compressed with gzip/Zopfli and encoded into chunks of at most 4,096 bytes. Each chunk is stored as the `AppLoader` field of a chunk account. The app account stores a small bootstrap loader that points to the manifest account and contains the content hash. The manifest account lists the chunk accounts in order, so adding chunks does not grow the bootstrap loader. The loader reassembles the chunks, checks the SHA-256 hash of the compressed data, decompresses it and runs the app only if the hash matches. The website keeps the last verified version cached. Each network currently uses 39 chunk accounts (`pwac1`–`pwac39`); see `pwa/mainnet-config.json` and `pwa/manifest.json` (testnet).
+- **Wallets.** On mainnet, users can sign in only with Xaman. The app creates a separate Ed25519 chat wallet in the browser, protected by a password and an encrypted copy on the ledger. Only the testnet also offers creating or importing a standalone Ed25519 wallet key. Only Ed25519 keys are supported. The user activates the wallet by sending it XAH; the app recommends 1.5 XAH, of which 1 XAH remains as the account reserve.
 - **Registration.** A `REG` transaction to the app account publishes the user's X25519 and ML-KEM-768 public keys and an optional public nickname. Publishing another registration changes or removes the nickname.
 - **Messages.** Each message is a signed `Invoke` transaction sent directly to the recipient's wallet, with the encrypted envelope in an `OC1` memo. A handshake also carries the ML-KEM ciphertext in `Blob`. The first Saved history message additionally carries the same ML-KEM secret sealed to the sender in an `OCK` memo. Legacy archive copies use an `OCA` memo.
 - **Loading chats.** At login the app reads the user's own transaction history and rebuilds the chat list. Public encryption keys for a known address are read from that address's history. Nickname search runs only when requested and scans up to three recent pages of the app account's history.
@@ -47,7 +85,10 @@ Login and polling
 | `pwa/src/xahau.js`, `pwa/src/ripemd160.js` | Wallet derivation, transaction serialization, signing and RPC |
 | `pwa/src/directory.js` | Registration and nickname lookup |
 | `pwa/src/store.js` | IndexedDB storage with an in-memory fallback |
-| `pwa/build.mjs`, `pwa/publish.mjs`, `pwa/republish*.mjs` | App build and publishing scripts |
+| `pwa/src/chat-tools.js`, `pwa/src/translation/` | Notifications button, translation UI and locally verified translation runtime |
+| `pwa/src/polls.js`, `pwa/src/avatars.js`, `pwa/src/network.js` | Polls and pinned group messages, avatars, network settings |
+| `pwa/build.mjs`, `pwa/publish-mainnet.mjs`, `pwa/publish.mjs`, `pwa/republish*.mjs` | App build and publishing scripts |
+| `pwa/mainnet-config.json` | Public mainnet app, hook and default-group configuration |
 | `pwa/manifest.json`, `pwa/chunks.json` | Public deployment manifest and chunk-account baseline |
 | `hook/` | Hook source, compiler headers and deployment scripts |
 | `scripts/` | Testnet RPC helpers and AppLoader validation |
@@ -55,7 +96,7 @@ Login and polling
 
 ## Sign in with Xaman and chat wallets
 
-Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman**. This uses the OAuth 2.0 authorization-code flow with PKCE (S256) and returns to https://orbitchat.cloud/. The browser contains only the public XAMAN_API_KEY from pwa/src/xamanauth.js; the Xaman API secret is never included. This is the only sign-in method on mainnet; creating or importing a wallet key remains available only on testnet. On other hosts, selecting Sign in with Xaman opens orbitchat.cloud.
+Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman**. This uses the OAuth 2.0 authorization-code flow with PKCE (S256) and returns the user to orbitchat.cloud. The browser contains only the public XAMAN_API_KEY from pwa/src/xamanauth.js; the Xaman API secret is never included. This is the only sign-in method on mainnet; creating or importing a wallet key remains available only on testnet. On other hosts, selecting Sign in with Xaman opens orbitchat.cloud.
 
 1. The main Xahau address returned by Xaman identifies the user. Orbit Chat never receives the main wallet's key.
 2. On first use, the user chooses a password of at least eight characters. The browser creates a separate chat wallet and encrypts its key with scrypt and AES-256-GCM. The pending encrypted wallet is saved locally before Orbit Chat shows the **Confirm link in Xaman** link and QR code.
@@ -63,13 +104,13 @@ Open [orbitchat.cloud](https://orbitchat.cloud/) and choose **Sign in with Xaman
 4. The user funds the chat wallet and publishes its encryption keys. Messages are then signed by the chat wallet without Xaman prompts.
 5. On another device, the user signs in with the same Xaman account and enters the chat-wallet password to decrypt the latest binding locally.
 
-Clients accept messages claiming a linked identity only when the main address has a valid binding for that chat wallet. The latest binding replaces earlier ones, and a revocation memo disables the binding. **Forgot password: create a new chat wallet** creates a replacement and requires a new binding signature; funds already in the old chat wallet stay there.
+Clients accept messages claiming a linked identity only when the main address has a valid binding for that chat wallet. The latest binding replaces earlier ones, and a revocation memo disables the binding. **Forgot password: create a new chat wallet** creates a replacement and requires a new binding signature. The new chat wallet has different keys, so it cannot read the old history. Private groups must invite the new chat wallet again. Funds already in the old chat wallet stay there, unless the old wallet is still open on another device and the user moves those funds first.
 
-All Xaman signing requests, including binding, revocation, top-up and payments from the main wallet, use force_network XAHAUTESTNET and NetworkID 21338. To use testnets in Xaman, enable **Settings → Advanced → Developer mode**, then switch to **Xahau Testnet** with the network switcher at the top right of the home screen.
+Xaman signing requests, including binding, revocation, top-up and payments from the main wallet, must be signed by the linked main wallet. They use force_network XAHAU and NetworkID 21337 on mainnet, or XAHAUTESTNET and NetworkID 21338 on testnet. To use testnets in Xaman, enable **Settings → Advanced → Developer mode**, then switch to **Xahau Testnet** with the network switcher at the top right of the home screen.
 
-**Top up chat wallet** requests a fixed 1.5 XAH payment from the main wallet to activate a new chat wallet. After activation, the user can choose 1, 5 or 10 XAH or enter a custom amount greater than 0 and up to 10,000 XAH, with at most six decimal places. Tips and incoming payments for a linked user go to the recipient's main address. **Withdraw to main wallet** sends the chat wallet's balance above its reserve only to the linked main address. The button shows progress while sending. After validation, the app shows the amount sent, the updated balance, a link to the transaction, and a Wallet history entry, or an error if the withdrawal fails. **Close chat wallet** is shown only when the network enables DeletableAccounts; otherwise the app says it is not available on this network yet. **Revoke chat wallet binding** asks the main wallet to sign a revocation.
+**Top up chat wallet** requests a fixed 1.5 XAH payment from the linked main wallet to activate a new chat wallet. All in-app top-ups come from that linked main address. After activation, the user can choose 1, 5 or 10 XAH or enter a custom amount greater than 0 and up to 10,000 XAH, with at most six decimal places. Tips and incoming payments for a linked user go to the recipient's main address. **Withdraw to main wallet** sends the chat wallet's balance above its reserve only to the linked main address. The button shows progress while sending. After validation, the app shows the amount sent, the updated balance, a link to the transaction, and a Wallet history entry, or an error if the withdrawal fails. **Close chat wallet**, after confirmation, sends an `AccountDelete` transaction that deletes the chat wallet account and sends its remaining balance, including the reserve and minus the network fee, to the linked main address. This button is shown only when the network enables DeletableAccounts; otherwise the app says it is not available on this network yet. **Revoke chat wallet binding** asks the main wallet to sign a revocation.
 
-The current device keeps the active chat wallet in browser storage so the user can continue chatting. Logging out removes that local session. The encrypted binding remains public on the ledger, so use a strong password: anyone can try passwords against the encrypted data offline.
+The current device keeps the active chat wallet in browser storage so the user can continue chatting. The **Log out** button removes the active wallet from that browser. The encrypted binding remains public on the ledger, so use a strong password: anyone can try passwords against the encrypted data offline.
 
 ## Cryptography
 
@@ -122,7 +163,7 @@ Other recovery data:
 - **Legacy ledger archives.** Earlier versions could attach a separate archive copy to each sent message. The app can still read those copies; new messages do not add them.
 - **Export and import.** Wallet & Settings exports the device's sent and received messages, encryption state and hidden chats as data encrypted with a key derived from the wallet. Import it on another device using the same wallet. The embedded xahauwin page supports copying and pasting the backup data. Export and import are free. Stop using the old device after exporting; using the same ratchet conversations on two devices can break decryption.
 
-Opening the app inside the xahauwin page may leave only in-memory storage. Use **Open in new window** to keep browser data between reloads.
+Opening the app inside the xahauwin page may leave only in-memory storage. Inside xahauwin's sandboxed view, **Notifications** and **Translate in new tab** ask xahauwin to open orbitchat.cloud in a new tab. **Sign in with Xaman** on another host redirects to orbitchat.cloud; use [orbitchat.cloud](https://orbitchat.cloud/) directly to sign in.
 
 ## Groups
 
@@ -143,7 +184,7 @@ Four ways to join:
 3. **Join request.** A `JOIN` transaction to the group account, with an optional note encrypted to the admin. An admin or moderator can approve it by sending an invitation, or reject it with a signed group update.
 4. **Public catalog.** `GRP` transactions publish public groups to the app account. The catalog loads only when requested. Public group keys are public, so anyone can read those groups.
 
-Every user automatically joins the built-in public general chat **Orbit Chat** (`r4djMiKF9v5at26HcMhsPfawheRTEmdYcz`). Its public description is in `hook/default-group.json`; the key in that file is intentionally public and is not a wallet key.
+Every user automatically joins the built-in public general chat **Orbit Chat**: `rBmiQx9U6iXcWDHu8DRJpUrmzy5itceAus` on mainnet (`pwa/mainnet-config.json`) and `r4djMiKF9v5at26HcMhsPfawheRTEmdYcz` on testnet (`hook/default-group.json`). The group keys in those files are intentionally public and are not wallet keys.
 
 ### Group roles and leaving
 
@@ -193,7 +234,7 @@ Each client computes counts, percentages and the list of voters from the ledger.
 
 ### Live updates
 
-The client subscribes through the Xahau Testnet WebSocket to validated transactions involving the user's account, every active group account and the app account. On a transaction it synchronizes messages, roles, keys and avatars. It also polls every 20 seconds, including when the WebSocket is disconnected. Returning to the tab, making it visible, or reconnecting triggers a full resynchronization.
+The client subscribes through the WebSocket of the selected Xahau network (`wss://xahau.network` or `wss://xahau-test.net`) to validated transactions involving the user's account, every active group account and the app account. On a transaction it synchronizes messages, roles, keys and avatars. It also polls every 20 seconds, including when the WebSocket is disconnected. Returning to the tab, making it visible, or reconnecting triggers a full resynchronization.
 
 Each build embeds a version identifier, and the publisher writes the same identifier into the app account's loader. The client checks that identifier periodically and when returning to the app or reconnecting. If it differs, the banner **New version, tap to update** reloads the app when tapped.
 
@@ -209,13 +250,15 @@ An admin can delete a group for everyone by publishing a signed `GST` with `clos
 
 None of these actions removes transactions from the ledger. A modified client can still read or post messages. Closing a group leaves its account reserve frozen.
 
-The general **Orbit Chat** admin is the Alice test wallet, `rJyRugfFfuMafspUqCy7uY3zPoYYr9SWWU`.
+The initial admins of the mainnet general **Orbit Chat** group are `rGCGLNVMAJyvVxJzh8tQiwScbXSpUbWfzN` and `rMAGjhTxprnejJyePGVpGWoVayfbCrVZKx`, as listed in `pwa/mainnet-config.json`. The initial admin of the testnet general group is the Alice test wallet, `rJyRugfFfuMafspUqCy7uY3zPoYYr9SWWU`.
 
 ### Chat order and pinned chats
 
-The official public **Orbit Chat** (address r4djMiKF9v5at26HcMhsPfawheRTEmdYcz) always appears first in the chat list unless the user hides it. It is not hidden automatically after five days. Unhiding it returns it to the top. Search results retain this order when the matching chats are displayed.
+The official public **Orbit Chat** of each network always appears first in the chat list unless the user hides it. It is not hidden automatically after five days. Unhiding it returns it to the top. Search results retain this order when the matching chats are displayed.
 
 Long-pressing or right-clicking another chat or group opens a menu with **Pin** or **Unpin**. Each visible chat row also has a 📌 button. Pinned chats appear immediately after Orbit Chat, in the order they were pinned, and show a 📌 marker. Unpinning returns a chat to its normal position by recent activity. Pins are stored in the wallet's local IndexedDB on that device, like the mute setting, and do not create ledger transactions.
+
+Group admins and moderators can also pin messages within a group for everyone. These pins are group messages written to the ledger, so pinning or unpinning a message costs a transaction fee. Clients ignore pin actions from other roles.
 
 ### Hiding groups
 
@@ -234,6 +277,8 @@ Unread badges appear next to each chat and group, and the Chats tab shows the to
 
 In Wallet & Settings, each user can choose an NFT, Gravatar, identicon, or automatic avatar. The choice is public and is saved in one REG transaction using optional AvatarMode and URITokenID HookParameters. REG remains valid without these fields, and the hook does not store avatar state.
 
+For users linked through Xaman, Orbit Chat first looks for an NFT or Gravatar avatar associated with the linked main wallet. If that yields only an identicon, it uses the chat wallet's avatar.
+
 Without an explicit choice, Orbit Chat tries the saved NFT, then Gravatar based on the account's EmailHash, then an identicon generated locally from the wallet address. An explicitly chosen NFT or Gravatar falls back to the identicon if it is unavailable. The app checks NFT ownership on the ledger. Changing the nickname keeps the avatar choice, and changing the avatar keeps the nickname. Avatar lookups are cached until the app is reopened or the current user changes their avatar. Other users may need to reopen the app to see a change.
 
 Each avatar change costs one registration transaction fee. Loading and viewing avatars is free.
@@ -246,7 +291,7 @@ Payments, destination tags, payment memos, and tips are public on Xahau. If the 
 
 ### Payment notices
 
-Every successful native XAH payment received by the user appears as a system message, whether it is an Orbit Chat transfer, a tip, or a transfer from another wallet. The recipient sees **💸 You received X XAH from …**, the time, and a link to the transaction on [XahauWin Testnet](https://testnet.xahauwin.com/). Explorer links use https://testnet.xahauwin.com/ on testnet and https://xahauwin.com/ on mainnet. For a tip, the notice also identifies the original message when it is available. The sender sees **💸 You sent X XAH to …** if a direct chat with the recipient exists.
+Every successful native XAH payment received by the user appears as a system message, whether it is an Orbit Chat transfer, a tip, or a transfer from another wallet. The recipient sees **💸 You received X XAH from …**, the time, and a link to the transaction on xahauwin. Explorer links use https://testnet.xahauwin.com/ on testnet and https://xahauwin.com/ on mainnet. For a tip, the notice also identifies the original message when it is available. The sender sees **💸 You sent X XAH to …** if a direct chat with the recipient exists.
 
 Payments from or to a linked user's main address appear in that user's chat-wallet conversation. Transfers between your own main wallet and your chat wallet appear only in **Wallet history** on the **Wallet** screen, including top-ups such as **⬆ Top-up 1.5 XAH from your main wallet**. They do not create a chat or count as unread.
 
@@ -270,7 +315,7 @@ Replies work in group and direct chats. Tap **↩** next to a message to show a 
 
 ## Costs
 
-Approximate testnet figures. The wallet queries the fee before signing, and fees vary with transaction size and network load.
+Approximate figures measured on testnet; mainnet uses the same kinds of transactions with real XAH. The wallet queries the fee before signing, and fees vary with transaction size and network load.
 
 | Action | Approximate cost |
 | --- | --- |
@@ -300,63 +345,64 @@ Approximate testnet figures. The wallet queries the fee before signing, and fees
 | Publish one app chunk or the loader | About 0.0049 XAH per changed account |
 | Additional publishing chunk account | About 1 XAH of account reserve, plus funding and fees |
 
-The 31 December 2026 testnet release, available at [orbitchat.cloud](https://orbitchat.cloud/), cost 6.735757 testnet XAH to publish: 6.6 XAH funded six new chunk accounts, and 0.135757 XAH paid transaction fees.
+The 31 December 2026 testnet release cost 6.735757 testnet XAH to publish: 6.6 XAH funded six new chunk accounts, and 0.135757 XAH paid transaction fees.
 
 Installing a hook costs substantially more than sending a message; the two hook installations during the direct-delivery change together cost about 1.86 testnet XAH. Combined encoded message and archive memos are limited to 980 bytes by the client, so legacy archived messages have less room for text.
 
+## Push notifications
+
+Push notifications are an optional, separate add-on. The 🔔 **Notifications** button opens [orbitchat.cloud/notify/](https://orbitchat.cloud/notify/), or [orbitchat.cloud/testnet/notify/](https://orbitchat.cloud/testnet/notify/) for testnet. The notifier's service code is kept in a separate private repository.
+
+- The notification page reads the chat address and the list of joined groups (group addresses, names and whether each group is public) from browser metadata. It does not read wallet keys or messages.
+- Cloudflare stores the browser's push subscription (endpoint and Web Push encryption keys), the chat address, notification settings including group addresses and names, the network, a random device identifier and timestamps.
+- A Cloudflare Worker cron runs every 2 minutes. It reads public Xahau transactions and sends a Web Push alert. The alert says who sent the message and, for a group, the group's name. It never contains the message text. The service cannot decrypt messages.
+- Defaults: direct messages **on**, private groups **on**, public groups **off**. Each can be changed on the notification page.
+- **Turn off notifications** unsubscribes the browser and deletes its subscription from the service. The scanner also deletes subscriptions that the push service reports as expired.
+- When the browser asks for permission, choose **Always allow**. A temporary permission stops notifications when it ends.
+- On iPhone and iPad, notifications work only after adding the notification page to the Home Screen (**Share → Add to Home Screen**) and opening it from there.
+
+Notifications can arrive up to about two minutes after a message, or later if the scanner has a backlog. Unlike the chat itself, this add-on depends on Cloudflare and the browser's Web Push service.
+
+## On-device translation
+
+Incoming messages have a **Translate** button. Translation runs on the user's device with Bergamot, the engine used by Firefox Translations, compiled to WebAssembly. The decrypted text is not sent to a translation service. Downloading the files still reveals to those file hosts that the browser requested them.
+
+- Supported languages: English, Russian, Ukrainian, Spanish, German, French, Japanese and Chinese. The app detects the message language. Translations between two non-English languages go through English.
+- Choose the target language in **Wallet → Wallet & Settings → Translation language**. **Auto (browser)** follows the page or browser language and falls back to English. The choice is saved only on that device.
+- The translator is downloaded on first use. The runtime and WebAssembly engine come from `https://orbitchat.cloud/translate/` (testnet: `/testnet/translate/`). Model files are downloaded first from IPFS through a Pinata gateway; if that fails or the file is invalid, the app tries the copy under `https://orbitchat.cloud/translate/models/`. Testnet uses its own copy under `/testnet/translate-demo/models/`.
+- Before using a file, the app checks its SHA-256 hash against hashes pinned in the on-ledger app. Files that fail verification are not used. Verified files are cached in the browser.
+- Translation is automatic and may contain errors. **Show original** switches back to the original message.
+
 ## Build and publish
 
-Requirements: Node.js with ES module and import support (Node 20 or later) and npm. The browser needs DecompressionStream and Web Crypto. Build and test commands below are run from the repository root.
+Requirements: Node.js with ES module and import support (Node 20 or later) and npm. The browser needs DecompressionStream and Web Crypto. Run commands from the repository root.
 
 ```sh
 npm ci
-npm run build
-npm run build:hook
+npm run build                  # testnet -> pwa/index.html
+node pwa/build.mjs --mainnet   # mainnet, using pwa/mainnet-config.json -> pwa/mainnet/index.html
+npm run build:hook             # hook -> hook/orbit_msg.wasm
 ```
 
-`npm run build` bundles `pwa/src/app.js` and its libraries into `pwa/index.html`, using the public app address and hook namespace in `hook/deploy-result.json`. The chunk count printed by this build is a base64 estimate; the current publisher uses more compact encoding.
+The build bundles `pwa/src/app.js` and its libraries into a single HTML file. The current build and publishing scripts use absolute paths from the maintainer's environment; adjust those paths before running them in another checkout.
 
-### Wallet file
-
-Publishing and most tests need a local `testnet-wallets.json` in the repository root. It is ignored by Git. Store it with restrictive permissions such as `chmod 600 testnet-wallets.json`, and never commit it. Each entry maps a role to a wallet:
-
-```json
-{
-  "app":   { "address": "<app address>",   "seed": "<app wallet key>" },
-  "alice": { "address": "<test address>",  "seed": "<test wallet key>" },
-  "bob":   { "address": "<test address>",  "seed": "<test wallet key>" },
-  "carol": { "address": "<test address>",  "seed": "<test wallet key>" },
-  "pwac1": { "address": "<chunk address>", "seed": "<chunk wallet key>" },
-  "pwac2": { "address": "<chunk address>", "seed": "<chunk wallet key>" }
-}
-```
-
-Chunk roles must be consecutive (`pwac1`, `pwac2`, …), and the existing chunk accounts must match the publisher's previous manifest. Add a funded `manifest` entry for the manifest account. To add a chunk, add and fund the next consecutive chunk wallet yourself before republishing. The current republisher only uses accounts already listed in the wallet file and stops if there are not enough chunk accounts. If an initial deployment needs funding for new wallets, `scripts/testnet.mjs` reads a funded `player` role from the same file.
-
-### Update the existing testnet app
+Publishing requires the wallets of the app, manifest and chunk accounts. Keep them in local files with restrictive permissions, ignored by Git, and never commit them.
 
 ```sh
-npm run build
+# Testnet
 node pwa/republish-stateless.mjs            # prepares the loader; submits no transactions
 node pwa/republish-stateless.mjs --execute  # writes changed chunks, then the manifest, then the bootstrap loader
+
+# Mainnet (real XAH)
+node pwa/publish-mainnet.mjs                # dry run; submits no transactions
+node pwa/publish-mainnet.mjs --execute      # funds missing accounts if needed, then publishes
 ```
 
-Publishing edits the generated `pwa/loader.html` and, when executed, `pwa/manifest.json`. All publishing scripts target Xahau Testnet.
+The mainnet publisher writes changed chunks, then the manifest, then the app loader. If missing, it also sets up the hook and the official public group. Add and fund extra chunk accounts when a build no longer fits in the existing ones.
 
-### Build and update the hook
+`pwa/build-translation.mjs` and `pwa/build-translation-mainnet.mjs` build the translation runtime and the pinned hashes from the website's translation files. The website itself is deployed separately from [orbit-chat-site](https://github.com/MAG-SH-1/orbit-chat-site).
 
-```sh
-npm run build:hook
-node hook/upgrade-stateless.mjs            # simulates the upgrade
-node hook/upgrade-stateless.mjs --execute  # installs the hook on the existing testnet app
-```
-
-See [hook/README.md](hook/README.md).
-
-### Legacy scripts
-
-- `hook/deploy-and-test.mjs` was the initial deployment and test script. It generates wallets if needed, funds them and immediately submits transactions. Its registration and message tests describe the earlier protocol.
-- `pwa/publish.mjs` is the earlier initial publisher, and `pwa/republish.mjs` is the earlier republisher. Both use the older formats. Use `pwa/republish-stateless.mjs` for current updates.
+To update the testnet hook, run `node hook/upgrade-stateless.mjs` to simulate or add `--execute` to install it; see [hook/README.md](hook/README.md). The older `pwa/publish.mjs`, `pwa/republish.mjs` and `hook/deploy-and-test.mjs` scripts are for earlier or initial deployments and should not be used for routine updates.
 
 ## Tests
 
@@ -379,14 +425,20 @@ python3 live-delete-direct.py
 
 ## Limitations
 
-- Testnet only. Moving to another network requires changing network IDs, RPC endpoints and deployment configuration.
+- Mainnet and testnet are separate. Accounts, messages and groups do not carry over between them.
 - The ledger is permanent. Neither messages nor metadata can be deleted from it.
-- Losing the wallet key and all devices loses access permanently. There is no recovery service.
+- Forgetting the chat password, or losing a testnet wallet key and all devices that hold it, loses access to the encrypted history permanently. There is no password recovery service. Mainnet users can create a new chat wallet instead.
 - Older incoming messages sent through the app account before direct delivery are not automatically discovered on a new device. They remain available only on a device that saved them or through an imported backup.
 - Direct messages are filtered only by the client. Anyone can send malformed or spam transactions to a wallet; the app ignores them, but they remain in the wallet's ledger history.
 - Nickname search is limited to recent app-account transactions. Use a full wallet address to find other users.
 - Public RPC nodes may rate-limit requests, and login reads the user's account history.
-- Messages are short text. There are no file attachments or push notifications.
+- Messages are short text. There are no file attachments.
+- The website loader, notification service, translation files and some avatar images are served from outside the ledger. Hash checks protect the app and translation files against unrecognized changes, but the website itself is not stored on the ledger.
 - The default Saved history mode does not provide forward secrecy.
-- The embedded xahauwin view may not persist local data.
-- This repository is a snapshot of an actively developed MVP; its security has not been audited.
+- The embedded xahauwin view may not persist local data; Xaman sign-in, notifications and translation require orbitchat.cloud.
+- This is an actively developed project. It has not been independently security-audited.
+- The publisher can still update the on-ledger app. The planned community vote and black-holing of the app, manifest and chunk accounts would make the published app immutable.
+
+## License
+
+[ISC License](LICENSE), copyright (c) 2026 MAG-SH-1.
